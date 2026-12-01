@@ -1,0 +1,31 @@
+name: Feature or helper request
+description: Propose a new helper, or a change to an existing one.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Start from the problem. Helpers exist because agents hand-wrote the same thing again and again, so show the code you keep writing.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What do you or your agent write by hand in a cell today, and what goes wrong?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Your proposal
+      description: The function and the guarantee you want, for example "raises instead of returning a partial result".
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you tried instead
+  - type: checkboxes
+    id: search
+    attributes:
+      label: Before you submit
+      options:
+        - label: I searched the open and closed issues for this request.
+          required: true

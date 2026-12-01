@@ -1,0 +1,75 @@
+name: Bug report
+description: A helper returns the wrong result, raises the wrong error or bypasses a Hermes guard.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. A minimal reproduction gets the fastest fix.
+        For a security problem, do not open an issue: [report it privately](https://github.com/butshouldwe/hermes-codekit/security/advisories/new).
+  - type: input
+    id: version
+    attributes:
+      label: hermes-codekit version or commit
+      description: '`python -c "import codekit; print(codekit.__version__)"`, or the commit you installed from.'
+      placeholder: '0.0.1'
+    validations:
+      required: true
+  - type: dropdown
+    id: module
+    attributes:
+      label: Module
+      options:
+        - codekit.run
+        - codekit.git
+        - codekit.edit
+        - codekit.data
+        - codekit.hermes.kanban
+        - codekit.compat
+        - Something else
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Where it ran
+      options:
+        - Inside a Hermes execute_code cell
+        - Plain Python, outside Hermes
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: The smallest code that shows the problem, and its input.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: The result or the full traceback.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: |
+        Python 3.12 on Ubuntu 24.04
+        Hermes Agent version, if the bug happened in a cell
+  - type: checkboxes
+    id: search
+    attributes:
+      label: Before you submit
+      options:
+        - label: I searched the open and closed issues for this bug.
+          required: true

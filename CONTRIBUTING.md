@@ -3,6 +3,11 @@
 Pull requests go to `main` on GitHub. A maintainer reviews and merges them;
 authorship is kept.
 
+Everyone taking part follows the
+[code of conduct](.github/CODE_OF_CONDUCT.md). Use the issue forms for bugs,
+requests and questions; report a security problem privately, as
+[SECURITY.md](SECURITY.md) describes.
+
 ## Before you open a pull request
 
 Run the same checks as CI:

@@ -1,7 +1,7 @@
 name: ci
 
 # Required status checks:
-#   ci / verify    lint, format, types, unit tests, benchmark smoke
+#   ci / verify    lint, format, types, unit tests, benchmark smoke, stranger test
 #   ci / contract  tests against the real Hermes RPC stub and server
 
 on:
@@ -71,6 +71,14 @@ jobs:
         # Measurement is advisory; this proves the benchmarks still run and the
         # scaling controls still hold.
         run: uv run pytest -q -p no:cacheprovider bench
+
+      - name: Stranger test (build the wheel, install it fresh, run the README quickstart)
+        run: |
+          set -euo pipefail
+          uv build --wheel --out-dir /tmp/dist
+          uv venv --quiet /tmp/stranger
+          uv pip install --quiet --python /tmp/stranger/bin/python --no-deps /tmp/dist/*.whl
+          cd /tmp && /tmp/stranger/bin/python "$GITHUB_WORKSPACE/ci/quickstart.py" "$GITHUB_WORKSPACE"
 
   contract:
     # The official Hermes image, pinned by digest.
