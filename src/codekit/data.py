@@ -105,6 +105,9 @@ def _resolve_plain(text: str, line: int) -> Any:
     return text
 
 
+# YAML whitespace is space and tab only; str.strip() would also eat NBSP and the
+# other Unicode spaces, which YAML reads as content.
+_WS = " \t"
 _OTHER_BREAK = re.compile("[\r\x85\u2028\u2029]")
 _PLAIN_START_REFUSED = set("&*!|>%@`{}],")
 _KEY_START_REFUSED = set("?&*!|>%@`[]{},#-")
@@ -125,7 +128,7 @@ def _plain(text: str, line: int) -> Any:
 def _strip_comment(text: str) -> str:
     """Remove a trailing `` # comment`` from plain text."""
     cut = text.find(" #")
-    return (text if cut < 0 else text[:cut]).rstrip()
+    return (text if cut < 0 else text[:cut]).rstrip(_WS)
 
 
 def _quoted(text: str, line: int) -> tuple[str, str]:
@@ -163,30 +166,30 @@ def _quoted(text: str, line: int) -> tuple[str, str]:
 
 
 def _after_quoted(rest: str, line: int) -> None:
-    rest = rest.strip()
+    rest = rest.strip(_WS)
     if rest and not rest.startswith("#"):
         raise YamlSubsetError(line, f"unexpected text after quoted scalar: {rest[:20]!r}")
 
 
 def _flow_seq(text: str, line: int) -> list[Any]:
-    body = text.strip()
+    body = text.strip(_WS)
     if not body.endswith("]"):
         raise YamlSubsetError(line, "flow sequence must close on its own line")
-    inner = body[1:-1].strip()
+    inner = body[1:-1].strip(_WS)
     items: list[Any] = []
     while inner:
         if inner[0] in "[{":
             raise YamlSubsetError(line, "nested flow collections are unsupported")
         if inner[0] in "'\"":
             value, rest = _quoted(inner, line)
-            rest = rest.lstrip()
+            rest = rest.lstrip(_WS)
             if rest and not rest.startswith(","):
                 raise YamlSubsetError(line, "expected ',' in flow sequence")
             items.append(value)
-            inner = rest[1:].lstrip()
+            inner = rest[1:].lstrip(_WS)
             continue
         token, _, inner = inner.partition(",")
-        token, inner = token.strip(), inner.lstrip()
+        token, inner = token.strip(_WS), inner.lstrip(_WS)
         if not token:
             raise YamlSubsetError(line, "empty item in flow sequence")
         if ":" in token or "#" in token:
@@ -226,7 +229,7 @@ class _Parser:
     def skip(self) -> None:
         while self.i < len(self.lines):
             raw = self.lines[self.i]
-            body = raw.strip()
+            body = raw.strip(_WS)
             if body and not body.startswith("#"):
                 self._indent(raw)
                 if raw.startswith(("---", "...")) and raw[3:4] in ("", " "):
@@ -242,7 +245,7 @@ class _Parser:
 
     def current(self) -> tuple[int, str]:
         raw = self.lines[self.i]
-        return self._indent(raw), raw.strip()
+        return self._indent(raw), raw.strip(_WS)
 
     def document(self) -> Any:
         if self.eof():
@@ -309,7 +312,7 @@ class _Parser:
         return result
 
     def value(self, rest: str, parent: int, line: int, *, seq_same_indent: bool) -> Any:
-        rest = rest.strip()
+        rest = rest.strip(_WS)
         if not rest or rest.startswith("#"):
             if self.eof():
                 return None
@@ -335,13 +338,18 @@ class _Parser:
                 return {}
             raise YamlSubsetError(line, "non-empty flow mappings are unsupported")
         text = _strip_comment(rest)
+        commented = text != rest.strip(_WS)
         parts = [text]
         # Multi-line plain scalar: deeper-indented continuation lines fold with spaces.
         while self.i < len(self.lines):
             raw = self.lines[self.i]
-            body = raw.strip()
+            body = raw.strip(_WS)
             if not body or self._indent(raw) <= parent or body.startswith("#"):
                 break
+            if commented:
+                raise YamlSubsetError(
+                    self.i + 1, "a comment ends a plain scalar; nothing continues it"
+                )
             if ": " in body or body.endswith(":") or " #" in body:
                 raise YamlSubsetError(self.i + 1, "ambiguous continuation line; quote the scalar")
             parts.append(body)
@@ -359,16 +367,27 @@ class _Parser:
             raise YamlSubsetError(line, f"unsupported block scalar header {header!r}")
         body: list[str] = []
         indent: int | None = None
+        leading = 0  # widest space-only line before the first content line
         while self.i < len(self.lines):
             raw = self.lines[self.i]
-            if not raw.strip():
-                body.append("")
+            if not raw.strip(" "):
+                # A space-only line is empty up to the block indent; spaces past it are
+                # content, as PyYAML keeps them. A tab-only line falls through to the
+                # tab-in-indentation refusal.
+                if indent is None:
+                    leading = max(leading, len(raw))
+                body.append("" if indent is None else raw[indent:])
                 self.i += 1
                 continue
             ind = self._indent(raw)
             if indent is None:
                 if ind <= parent:
                     break
+                if leading > ind:
+                    # PyYAML takes the block indent from such a line; the subset does not.
+                    raise YamlSubsetError(
+                        line, "a blank line before the block's first line is indented deeper"
+                    )
                 indent = ind
             if ind < indent:
                 break
@@ -424,7 +443,7 @@ def _split_key(content: str, line: int) -> tuple[Any, str] | None:
         if ch == "#" and idx > 0 and content[idx - 1] == " ":
             return None
         if ch == ":" and (idx + 1 == len(content) or content[idx + 1] == " "):
-            raw = content[:idx].rstrip()
+            raw = content[:idx].rstrip(_WS)
             if not raw:
                 return None
             if raw[0] in _KEY_START_REFUSED:
