@@ -1,23 +1,64 @@
 # hermes-codekit
 
-Typed, tested helpers for Python that runs inside a Hermes `execute_code` cell.
+[![CI](https://github.com/butshouldwe/hermes-codekit/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/butshouldwe/hermes-codekit/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/butshouldwe/hermes-codekit/blob/main/LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://github.com/butshouldwe/hermes-codekit/blob/main/pyproject.toml)
 
-The core is provider-neutral and has no runtime dependencies, because the
-`execute_code` kernel interpreter has no third-party packages.
+Typed, tested helpers for the Python an agent writes inside a
+[Hermes Agent](https://github.com/NousResearch/hermes-agent) `execute_code`
+cell. Commands and file writes go through Hermes' own guarded tools, so
+approvals and plugin hooks still apply.
 
-The helper set comes from telemetry. 18,354 `execute_code` calls across 943
-sessions (2026-10-31 to 2026-11-30) were ranked by the number of distinct
-sessions that hand-wrote the same thing. 5.5% of the parseable results failed,
-and about a fifth of those failures were ones a typed helper removes (wrong
-result keys, a missing `yaml` module, missing environment variables).
+- **Guarded by default.** In a cell, every command and write is a Hermes tool
+  call. The library never falls back to `subprocess` on its own.
+- **No runtime dependencies.** The cell interpreter has no third-party
+  packages, so neither does the core.
+- **Built from telemetry.** The helpers cover what agents hand-wrote most
+  often across 18,354 `execute_code` calls.
 
-## Guarded by default
+## Quickstart
+
+Install from GitHub. The package is not on PyPI yet.
+
+```bash
+pip install "hermes-codekit @ git+https://github.com/butshouldwe/hermes-codekit"
+```
+
+Outside Hermes, the helpers run locally, so you can try them in any Python
+3.11+ shell on Linux. A local `replace_once` swaps the file in with Linux's
+`renameat2`; elsewhere it raises `EditError`.
+
+<!-- quickstart: CI installs the built wheel in a fresh environment and runs this block. -->
+```python
+import pathlib, tempfile
+from codekit.data import parse_frontmatter
+from codekit.edit import replace_once
+from codekit.run import run
+
+doc = parse_frontmatter("---\nname: demo\ntags: [cli, yaml]\n---\nBody text.\n")
+print(doc.meta)  # {'name': 'demo', 'tags': ['cli', 'yaml']}, no PyYAML needed
+
+path = pathlib.Path(tempfile.mkdtemp()) / "notes.md"
+path.write_text("status: draft\n")
+replace_once(str(path), [("status: draft", "status: final")])  # all or nothing
+print(path.read_text(), end="")  # status: final
+
+r = run(["git", "--version"])  # RunResult(returncode, output, stderr, timed_out)
+print(r.returncode)  # 0
+```
+
+## Why use it in a cell
+
+An agent writing Python in a cell tends to reach for `subprocess`, `open()`
+and `import yaml`. The first two bypass the approvals and `pre_tool_call`
+hooks that guard the agent's own tool calls. The third fails, because the cell
+interpreter has no PyYAML. `codekit` gives the same conveniences without those
+failures.
 
 Inside a cell, `codekit` sends commands and writes through the cell's Hermes
 tool RPC (`terminal`, `read_file`, `write_file`). Approvals, `pre_tool_call`
 plugin hooks and `HERMES_WRITE_SAFE_ROOT` therefore still apply, and each call
-uses one unit of the cell's tool-call budget. The library never falls back to
-`subprocess` on its own. Outside Hermes, a local backend runs commands directly.
+uses one unit of the cell's tool-call budget.
 
 ```python
 from codekit.run import run
@@ -41,17 +82,47 @@ helpers that `hermes_tools` generates today.
 
 | Module | Guarantee |
 | --- | --- |
-| `run` | `RunResult(returncode, output, stderr, timed_out)`. A plain Hermes run merges streams the way the `terminal` tool does; `exact=True` returns stdout and stderr apart and byte-for-byte, checked against a length and sha256 taken in the shell, or raises `ToolError` when truncation, ANSI stripping, redaction or a result hook changed them, or when the shell has no sha256 tool. |
+| `run` | `RunResult(returncode, output, stderr, timed_out)`. A plain Hermes run merges streams the way the `terminal` tool does; `exact=True` returns stdout and stderr apart and byte-for-byte, checked against a length and sha256 taken in the shell, or raises `ToolError` when truncation, ANSI stripping, redaction or a result hook changed them, or when the shell has no sha256 tool. A run that times out is the exception: it returns its partial output unverified, with `timed_out=True`, so check `ok` before you rely on the output. |
 | `git` | `git -C <repo>` plumbing; NUL-safe status parsing; `blob_sha1` equals `git hash-object`. |
 | `edit` | Every anchor must occur exactly once, counting overlapping matches; no partial edit; line endings kept. The write is bound to the bytes the edit was made from, so a concurrent change raises `EditError` and nothing another writer wrote is lost; the write is verified on disk. Through Hermes, the bytes on disk after the guarded read must equal the snapshot, and Hermes refuses a write if the file changes after that read. Locally (Linux only), the new file swaps in atomically with `renameat2(RENAME_EXCHANGE)` and the swap is undone if it displaced anything but the snapshot. A symlink is written through. Not covered: a writer holding the file open from before the edit, whose later write lands on the replaced copy. |
-| `data` | A zero-dependency YAML subset that returns what `yaml.safe_load` returns, or raises `YamlSubsetError`. It refuses scalars that YAML 1.1 and 1.2 read differently. |
+| `data` | A zero-dependency YAML subset, tested against `yaml.safe_load`: it returns what PyYAML returns, or raises `YamlSubsetError`. It refuses selected number-like and time-like spellings that YAML 1.1 and 1.2 read differently, and line breaks other than LF and CRLF; it reads other scalars, booleans such as `yes` included, as PyYAML does. Known gaps, where it still differs from PyYAML: a whitespace-only line inside a block scalar loses its spaces, a trailing non-breaking space is dropped, and a plain scalar may continue after an inline comment where PyYAML raises. |
 | `hermes.kanban` | Board resolution identical to Hermes `kanban_db_path` (held by a contract matrix); read-only SQLite. |
+
+## Where the helper set comes from
+
+18,354 `execute_code` calls across 943 sessions (2026-10-31 to 2026-11-30)
+were ranked by the number of distinct sessions that hand-wrote the same
+thing. 5.5% of the parseable results failed, and about a fifth of those
+failures were ones a typed helper removes: wrong result keys, a missing
+`yaml` module, missing environment variables.
+
+## How it is tested
+
+- **Against real Hermes.** The `contract` CI job runs the helpers through the
+  real `execute_code` RPC stub and server, in the official Hermes image pinned
+  by digest.
+- **As a stranger installs it.** CI builds the wheel, installs it in a fresh
+  environment and runs the quickstart above.
+- **Strict types and lint.** `mypy --strict` and Ruff cover source, tests and
+  benchmarks.
+- **Benchmarks only where they mean something.** Pure CPU hot paths are
+  declared with their provenance in `bench/hot-paths.json`. Tool and network
+  calls get contract tests, not benchmarks.
 
 ## Status
 
-Pre-release (0.0.1). Not yet published as a wheel. A cell can use it today by
-putting the checkout's `src/` on `sys.path`. A Hermes-side registration seam,
-which would make it importable in every cell, is a separate proposal.
+Pre-release (0.0.1). Inside a cell today, put a checkout's `src/` on
+`sys.path`. A Hermes-side registration seam, which would make `codekit`
+importable in every cell, is a separate proposal.
 
-See `AGENTS.md` for the development loop and `CONTRIBUTING.md` before you
-open a pull request. Report security problems as `SECURITY.md` describes.
+## Contributing and security
+
+Read [CONTRIBUTING.md](https://github.com/butshouldwe/hermes-codekit/blob/main/CONTRIBUTING.md)
+before you open a pull request, and see `AGENTS.md` for the development loop.
+This project follows a
+[code of conduct](https://github.com/butshouldwe/hermes-codekit/blob/main/.github/CODE_OF_CONDUCT.md).
+Report a security problem privately, as
+[SECURITY.md](https://github.com/butshouldwe/hermes-codekit/blob/main/SECURITY.md)
+describes.
+
+MIT licensed.

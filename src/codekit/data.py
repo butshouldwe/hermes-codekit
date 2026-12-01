@@ -105,6 +105,7 @@ def _resolve_plain(text: str, line: int) -> Any:
     return text
 
 
+_OTHER_BREAK = re.compile("[\r\x85\u2028\u2029]")
 _PLAIN_START_REFUSED = set("&*!|>%@`{}],")
 _KEY_START_REFUSED = set("?&*!|>%@`[]{},#-")
 
@@ -202,6 +203,14 @@ class _Parser:
         if text.startswith("\ufeff"):
             text = text[1:]
         text = text.replace("\r\n", "\n")
+        # PyYAML also breaks lines at CR, NEL, LS and PS, and folds or rejects them; the
+        # subset reads only LF, so it refuses the rest rather than return a third answer.
+        other = _OTHER_BREAK.search(text)
+        if other:
+            raise YamlSubsetError(
+                text.count("\n", 0, other.start()) + 1,
+                f"line break {other.group()!r} other than LF or CRLF",
+            )
         # A final line break ends the last line; it does not start an empty one. Block
         # scalars need the difference: ``|+`` keeps exactly the breaks the input has (F8).
         self.final_newline = text.endswith("\n")
