@@ -72,6 +72,9 @@ _AMBIGUOUS = re.compile(
 )
 
 
+_NAN_VALUE = float("nan")
+
+
 def _resolve_plain(text: str, line: int) -> Any:
     if text in _NULL:
         return None
@@ -88,7 +91,9 @@ def _resolve_plain(text: str, line: int) -> Any:
     if _INF.fullmatch(text):
         return float("-inf") if text.startswith("-") else float("inf")
     if _NAN.fullmatch(text):
-        return float("nan")
+        # One shared NaN, so a repeated ``.nan`` key hits the duplicate-key refusal;
+        # PyYAML collapses such keys, a fresh NaN per key would keep both.
+        return _NAN_VALUE
     if _DATE.fullmatch(text):
         try:
             return _dt.date.fromisoformat(text)
@@ -109,7 +114,12 @@ def _resolve_plain(text: str, line: int) -> Any:
 # other Unicode spaces, which YAML reads as content.
 _WS = " \t"
 _OTHER_BREAK = re.compile("[\r\x85\u2028\u2029]")
-_PLAIN_START_REFUSED = set("&*!|>%@`{}],")
+# PyYAML's reader refuses any character outside this printable set, anywhere in the text.
+_NON_PRINTABLE = re.compile(
+    "[^\x09\x0a\x0d\x20-\x7e\x85\xa0-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]"
+)
+_SURROGATE = re.compile("[dD][89a-fA-F][0-9a-fA-F]{2}")
+_PLAIN_START_REFUSED = set("&*!|>%@`{}],?")
 _KEY_START_REFUSED = set("?&*!|>%@`[]{},#-")
 
 
@@ -151,6 +161,9 @@ def _quoted(text: str, line: int) -> tuple[str, str]:
     i = 1
     while i < len(text):
         if text[i] == "\\":
+            # json.loads would pair surrogate escapes into one character; PyYAML keeps two.
+            if text[i + 1 : i + 2] == "u" and _SURROGATE.fullmatch(text[i + 2 : i + 6]):
+                raise YamlSubsetError(line, "surrogate \\u escapes are unsupported")
             i += 2
             continue
         if text[i] == '"':
@@ -192,8 +205,10 @@ def _flow_seq(text: str, line: int) -> list[Any]:
         token, inner = token.strip(_WS), inner.lstrip(_WS)
         if not token:
             raise YamlSubsetError(line, "empty item in flow sequence")
-        if ":" in token or "#" in token:
-            raise YamlSubsetError(line, "flow mappings and comments inside [] are unsupported")
+        if any(ch in token for ch in ":#[]{}?"):
+            raise YamlSubsetError(
+                line, "flow mappings, nested collections and comments inside [] are unsupported"
+            )
         items.append(_plain(token, line))
     return items
 
@@ -208,6 +223,12 @@ class _Parser:
         text = text.replace("\r\n", "\n")
         # PyYAML also breaks lines at CR, NEL, LS and PS, and folds or rejects them; the
         # subset reads only LF, so it refuses the rest rather than return a third answer.
+        bad = _NON_PRINTABLE.search(text)
+        if bad:
+            raise YamlSubsetError(
+                text.count("\n", 0, bad.start()) + 1,
+                f"non-printable character {bad.group()!r}",
+            )
         other = _OTHER_BREAK.search(text)
         if other:
             raise YamlSubsetError(
@@ -226,9 +247,17 @@ class _Parser:
             raise YamlSubsetError(self.i + 1, "tab in indentation")
         return len(raw) - len(stripped)
 
+    def _no_tab(self, raw: str) -> None:
+        # PyYAML reads a tab as content only inside scalars and comments, and rejects it
+        # elsewhere; the subset strips tabs at line edges, so outside a comment-only line
+        # and a block scalar body it refuses every tab rather than guess which reading.
+        if "\t" in raw and not raw.lstrip(" ").startswith("#"):
+            raise YamlSubsetError(self.i + 1, "tab outside a comment or block scalar")
+
     def skip(self) -> None:
         while self.i < len(self.lines):
             raw = self.lines[self.i]
+            self._no_tab(raw)
             body = raw.strip(_WS)
             if body and not body.startswith("#"):
                 self._indent(raw)
@@ -346,6 +375,7 @@ class _Parser:
             body = raw.strip(_WS)
             if not body or self._indent(raw) <= parent or body.startswith("#"):
                 break
+            self._no_tab(raw)
             if commented:
                 raise YamlSubsetError(
                     self.i + 1, "a comment ends a plain scalar; nothing continues it"
@@ -357,7 +387,7 @@ class _Parser:
         if len(parts) > 1:
             if any(p[:1] in _PLAIN_START_REFUSED for p in parts):
                 raise YamlSubsetError(line, "unsupported syntax in a multi-line scalar")
-            return " ".join(parts)
+            return _plain(" ".join(parts), line)
         return _plain(text, line)
 
     def block_scalar(self, header: str, parent: int, line: int) -> str:

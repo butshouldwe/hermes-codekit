@@ -271,3 +271,45 @@ def test_non_breaking_space_is_content() -> None:
 def test_comment_ends_a_plain_scalar() -> None:
     with pytest.raises(YamlSubsetError, match="comment"):
         load_yaml("x: a # comment\n  b\n")
+
+
+# Review round 2: inputs that returned a value where PyYAML returns another or raises.
+ROUND2 = [
+    "? :\u00a0",
+    "? a\n",
+    "x: -\n \u00a0",
+    "x: 2000-01-01\n  00:00:00\n",
+    "[\u00a0[]]",
+    "x: [a, b{c}]\n",
+    "\v!",
+    "x: a\x00\n",
+    "x: '\x07'\n",
+    "a\t",
+    "\t\n",
+    "---\t",
+    "x: a\t\n",
+    "x: 'a\tb'\n",
+    "x: a\n  b\t\n",
+    "x: 1\n\t\ny: 2\n",
+    '"\\ud800\\udc00"',
+    'x: "\\uDBFF\\uDFFF"\n',
+    ".nan: a\n.nan: b\n",
+    "- .nan\n- .nan\n",
+    "x: |\n  a\tb\n",
+    "# a\tb\nx: 1\n",
+]
+
+
+@pytest.mark.parametrize("doc", ROUND2)
+def test_round2_parity(doc: str) -> None:
+    test_value_is_pyyaml_or_refused(doc)
+
+
+def test_tabs_kept_in_block_scalars_and_comments() -> None:
+    assert load_yaml("x: |\n  a\tb\n") == {"x": "a\tb\n"}
+    assert load_yaml("# a\tb\nx: 1\n") == {"x": 1}
+
+
+def test_repeated_nan_key_is_a_duplicate() -> None:
+    with pytest.raises(YamlSubsetError, match="duplicate key"):
+        load_yaml(".nan: a\n.nan: b\n")
