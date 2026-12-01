@@ -195,3 +195,32 @@ def _same(a: object, b: object) -> bool:
     if isinstance(a, float) and isinstance(b, float) and math.isnan(a):
         return math.isnan(b)
     return a == b
+
+
+# Line breaks other than LF and CRLF. PyYAML folds or
+# rejects them; the subset refuses them so it never returns a third answer.
+BREAKS = [
+    "1\r2",
+    "x: a\rb\n",
+    'x: "a\rb"\n',
+    "x: |\n  a\rb\n",
+    "1\x852",
+    "x: a\x85\n",
+    "x: a\u2028b\n",
+    'x: "a\u2029b"\n',
+]
+
+
+@pytest.mark.parametrize("doc", BREAKS)
+def test_other_line_breaks_are_refused(doc: str) -> None:
+    with pytest.raises(YamlSubsetError, match="line break"):
+        load_yaml(doc)
+
+
+@pytest.mark.parametrize("doc", BREAKS)
+def test_other_line_breaks_keep_pyyaml_parity(doc: str) -> None:
+    test_value_is_pyyaml_or_refused(doc)
+
+
+def test_crlf_still_parses() -> None:
+    assert load_yaml("a: 1\r\nb: 2\r\n") == {"a": 1, "b": 2}

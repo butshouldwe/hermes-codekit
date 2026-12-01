@@ -25,7 +25,8 @@ pip install "hermes-codekit @ git+https://github.com/butshouldwe/hermes-codekit"
 ```
 
 Outside Hermes, the helpers run locally, so you can try them in any Python
-3.11+ shell:
+3.11+ shell on Linux. A local `replace_once` swaps the file in with Linux's
+`renameat2`; elsewhere it raises `EditError`.
 
 <!-- quickstart: CI installs the built wheel in a fresh environment and runs this block. -->
 ```python
@@ -81,10 +82,10 @@ helpers that `hermes_tools` generates today.
 
 | Module | Guarantee |
 | --- | --- |
-| `run` | `RunResult(returncode, output, stderr, timed_out)`. A plain Hermes run merges streams the way the `terminal` tool does; `exact=True` returns stdout and stderr apart and byte-for-byte, checked against a length and sha256 taken in the shell, or raises `ToolError` when truncation, ANSI stripping, redaction or a result hook changed them, or when the shell has no sha256 tool. |
+| `run` | `RunResult(returncode, output, stderr, timed_out)`. A plain Hermes run merges streams the way the `terminal` tool does; `exact=True` returns stdout and stderr apart and byte-for-byte, checked against a length and sha256 taken in the shell, or raises `ToolError` when truncation, ANSI stripping, redaction or a result hook changed them, or when the shell has no sha256 tool. A run that times out is the exception: it returns its partial output unverified, with `timed_out=True`, so check `ok` before you rely on the output. |
 | `git` | `git -C <repo>` plumbing; NUL-safe status parsing; `blob_sha1` equals `git hash-object`. |
 | `edit` | Every anchor must occur exactly once, counting overlapping matches; no partial edit; line endings kept. The write is bound to the bytes the edit was made from, so a concurrent change raises `EditError` and nothing another writer wrote is lost; the write is verified on disk. Through Hermes, the bytes on disk after the guarded read must equal the snapshot, and Hermes refuses a write if the file changes after that read. Locally (Linux only), the new file swaps in atomically with `renameat2(RENAME_EXCHANGE)` and the swap is undone if it displaced anything but the snapshot. A symlink is written through. Not covered: a writer holding the file open from before the edit, whose later write lands on the replaced copy. |
-| `data` | A zero-dependency YAML subset that returns what `yaml.safe_load` returns, or raises `YamlSubsetError`. It refuses scalars that YAML 1.1 and 1.2 read differently. |
+| `data` | A zero-dependency YAML subset that returns what `yaml.safe_load` returns, or raises `YamlSubsetError`. It refuses number-like and time-like scalars that YAML 1.1 and 1.2 read differently, and line breaks other than LF and CRLF. Booleans such as `yes` read as `yaml.safe_load` reads them. |
 | `hermes.kanban` | Board resolution identical to Hermes `kanban_db_path` (held by a contract matrix); read-only SQLite. |
 
 ## Where the helper set comes from
