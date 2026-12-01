@@ -1,0 +1,29 @@
+# Contributing
+
+Pull requests go to `main` on GitHub. A maintainer reviews and merges them;
+authorship is kept.
+
+## Before you open a pull request
+
+Run the same checks as CI:
+
+```bash
+uv sync --locked
+uv run ruff check . && uv run ruff format --check .
+uv run mypy
+uv run pytest
+uv run pytest bench
+```
+
+If you change a backend or the Hermes tool contract, also run the contract
+suite against a real Hermes checkout (`ci/contract.sh`, see `AGENTS.md`).
+
+## Rules for evidence
+
+- A bug fix comes with a test that fails on the old code. Say in the pull
+  request that you saw it fail.
+- A number in the README or a docstring names its source. A performance
+  claim names the recorded run it comes from.
+- A new benchmark needs an entry in `bench/hot-paths.json` with its
+  provenance. Tool and network calls get contract tests, not benchmarks.
+- Keep the core free of runtime dependencies.

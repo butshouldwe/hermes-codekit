@@ -1,0 +1,90 @@
+name: ci
+
+# Required status checks:
+#   ci / verify    lint, format, types, unit tests, benchmark smoke
+#   ci / contract  tests against the real Hermes RPC stub and server
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Toolchain (uv release binary, sha256-pinned)
+        env:
+          UV_VERSION: "0.11.17"
+          UV_SHA256: 0017ccecaeb4d431d7f93b583ebff0c5c38e00eb734fcf13d05f72ca419125fe
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/uv
+          python3 - <<'EOF'
+          import hashlib, os, tarfile, urllib.request
+          v, want = os.environ["UV_VERSION"], os.environ["UV_SHA256"]
+          url = f"https://github.com/astral-sh/uv/releases/download/{v}/uv-x86_64-unknown-linux-gnu.tar.gz"
+          urllib.request.urlretrieve(url, "/tmp/uv/uv.tgz")
+          got = hashlib.sha256(open("/tmp/uv/uv.tgz", "rb").read()).hexdigest()
+          if got != want:
+              raise SystemExit(f"uv tarball sha256 {got} != pinned {want}")
+          with tarfile.open("/tmp/uv/uv.tgz") as t:
+              # Read the two known members by name; nothing else in the archive is written.
+              for name in ("uv", "uvx"):
+                  src = t.extractfile(f"uv-x86_64-unknown-linux-gnu/{name}")
+                  assert src is not None
+                  with open(f"/tmp/uv/{name}", "wb") as dst:
+                      dst.write(src.read())
+                  os.chmod(f"/tmp/uv/{name}", 0o755)
+          EOF
+          echo "/tmp/uv" >> "$GITHUB_PATH"
+
+      - name: Sync (locked)
+        run: uv sync --locked
+
+      - name: Lint and format
+        run: uv run ruff check . && uv run ruff format --check .
+
+      - name: Types
+        run: uv run mypy
+
+      - name: Unit tests
+        run: |
+          set -euo pipefail
+          uv run pytest -q -m "not contract" -p no:cacheprovider > /tmp/pytest.out 2>&1 || { cat /tmp/pytest.out; exit 1; }
+          cat /tmp/pytest.out
+          grep -Eq '[1-9][0-9]* passed' /tmp/pytest.out
+          if grep -Eq ' skipped' /tmp/pytest.out; then echo "skipped tests in CI"; exit 1; fi
+
+      - name: Benchmarks (smoke run of the declared hot paths and negative controls)
+        # Measurement is advisory; this proves the benchmarks still run and the
+        # scaling controls still hold.
+        run: uv run pytest -q -p no:cacheprovider bench
+
+  contract:
+    # The official Hermes image, pinned by digest.
+    name: contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    container:
+      image: nousresearch/hermes-agent@sha256:9774f4f39a9bb8c2f68ce728ed5e99ddbad282163be56764afacf88ed952b784
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Contract tests
+        env:
+          HERMES_HOME: /tmp/hermes-home
+        run: |
+          set -euo pipefail
+          sh ci/contract.sh

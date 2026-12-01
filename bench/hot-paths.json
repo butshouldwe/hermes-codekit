@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "policy": "Closed inventory: every benchmark in bench/ must be declared here, and every declared id must have exactly one benchmark (tests/test_bench_manifest.py). Only deterministic pure-CPU paths. Wall-clock locally is advisory; the CI metric is CodSpeed CPU simulation (instruction counts) once CodSpeed CI exists.",
+  "hot_paths": [
+    {
+      "id": "frontmatter_skill_doc",
+      "symbol": "codekit.data.parse_frontmatter",
+      "benchmark": "bench/test_bench_parsers.py::test_bench_frontmatter_skill_doc",
+      "provenance": "Session-corpus mining 2026-10-31..2026-11-30 (18,354 execute_code calls, 943 sessions): YAML/frontmatter loading in 476 calls across 123 sessions with the highest parsed failure rate of any cluster (15.1%); 62 cells failed on `import yaml`. Typical caller loops over every SKILL.md or catalog YAML in a tree, so per-document cost multiplies by thousands.",
+      "contract": "Parsing one skill-sized document stays a small fixed cost; a tree walk over ~3,000 documents must not become the slow step of a cell.",
+      "baseline_band": "pending: set from the first CodSpeed simulation run on main; proposed band +/-5% instructions"
+    },
+    {
+      "id": "yaml_config_doc",
+      "symbol": "codekit.data.load_yaml",
+      "benchmark": "bench/test_bench_parsers.py::test_bench_yaml_config_doc",
+      "provenance": "Same mining run: config.yaml and catalog YAML reads are the non-frontmatter half of the YAML cluster (yaml=86 calls/35 sessions as raw imports; toml/pyproject=32/10 rejected below). Config documents are larger than frontmatter and exercise nested block parsing.",
+      "contract": "Loading a config-sized document (hundreds of keys, nested lists, block scalars) stays well under a millisecond-class cost so cells can read config per call.",
+      "baseline_band": "pending: set from the first CodSpeed simulation run on main; proposed band +/-5% instructions"
+    },
+    {
+      "id": "anchored_edit_large_file",
+      "symbol": "codekit.edit.apply_replacements",
+      "benchmark": "bench/test_bench_edit.py::test_bench_anchored_edit_large_file",
+      "provenance": "Same mining run: exact-replace edits (assert s.count(a)==1; s.replace) in 2,271 calls across 217 sessions, 6.9% parsed failure rate. Edits target source files of thousands of lines with several pairs per call; occurrence counting scans the whole text per pair.",
+      "contract": "Twenty anchored replacements on a 5,000-line file stay linear in file size; a quadratic regression in occurrence counting would show here first.",
+      "baseline_band": "pending: set from the first CodSpeed simulation run on main; proposed band +/-5% instructions"
+    }
+  ],
+  "rejected": [
+    {
+      "surface": "codekit.run.run / HermesBackend.run",
+      "reason": "Tool RPC and process I/O; wall-clock measures the socket and shell, not codekit. Covered by contract tests."
+    },
+    {
+      "surface": "codekit.git.Git.*",
+      "reason": "Spawns git; I/O-bound. parse_status_z is pure CPU but outputs are small (tens of entries) and no decision would change on a slowdown."
+    },
+    {
+      "surface": "codekit.hermes.kanban.Board.*",
+      "reason": "SQLite I/O; dominated by the database, not codekit."
+    },
+    {
+      "surface": "codekit.edit.replace_once",
+      "reason": "File and tool I/O around apply_replacements; the CPU part is benchmarked directly."
+    },
+    {
+      "surface": "codekit.git.blob_sha1 / hash_file",
+      "reason": "hashlib-bound; would benchmark CPython's SHA-1, not codekit."
+    },
+    {
+      "surface": "codekit.data.loads_json",
+      "reason": "Thin wrapper over json.loads; would benchmark the stdlib."
+    }
+  ]
+}

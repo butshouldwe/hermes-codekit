@@ -1,0 +1,197 @@
+"""YAML subset: differential against PyYAML ``safe_load`` (test-only dependency)."""
+
+import datetime as dt
+import math
+
+import pytest
+import yaml
+
+from codekit.data import load_yaml, loads_json, parse_frontmatter
+from codekit.errors import YamlSubsetError
+
+SUPPORTED = [
+    "",
+    "# only a comment\n",
+    "a: 1\nb: two\nc: 3.5\nd: true\ne: no\nf: ~\ng:\n",
+    "name: x\nlist:\n  - a\n  - b\n",
+    "list:\n- a\n- b\nafter: 1\n",
+    "- a\n- - nested\n  - more\n- k: v\n  k2: v2\n",
+    "outer:\n  inner:\n    deep: [1, two, '3', \"4\"]\n  empty: []\n  map: {}\n",
+    "q1: 'it''s'\nq2: \"tab\\tnew\\nline \\u00e9\"\nq3: 'a # not comment'\n",
+    "url: http://x.test/a#frag\ncolon: a:b\ntrail: value  # comment\n",
+    "hex: 0x1F\nneg: -12\nplus: +3\ninf: .inf\nninf: -.Inf\nf: 1.5e+3\n",
+    "date: 2026-11-30\nversion: 1.2.3\nsemver: v1.0\n",
+    "lit: |\n  line one\n    indented\n  line three\nnext: 1\n",
+    "keep: |+\n  a\n\n\nstrip: |-\n  b\n\nfold: >\n  one\n  two\n\n  three\nend: 1\n",
+    "multi: this is\n  continued here\nk: v\n",
+    "'quoted key': 1\n\"dq key\": 2\n3: int key\nnull: null key\n",
+    'description: "Use when x. Behaviour: y"\ntags: [a, b-c, d_e]\n',
+    "a:\n  - b: 1\n    c:\n      - d\n  - e\n",
+    "\ufeffbom: 1\n",
+    "crlf: 1\r\nlist:\r\n  - x\r\n",
+]
+
+
+@pytest.mark.parametrize("doc", SUPPORTED)
+def test_matches_pyyaml_safe_load(doc: str) -> None:
+    assert load_yaml(doc) == yaml.safe_load(doc)
+
+
+def test_nan_matches_pyyaml() -> None:
+    assert math.isnan(load_yaml("x: .nan")["x"]) and math.isnan(yaml.safe_load("x: .nan")["x"])
+
+
+REFUSED = [
+    "a: &anchor 1\nb: *anchor\n",
+    "a: !!str 1\n",
+    "%YAML 1.2\n---\na: 1\n",
+    "---\na: 1\n---\nb: 2\n",
+    "? complex\n: key\n",
+    "a: {b: 1}\n",
+    "a: [[1]]\n",
+    "a: 1\na: 2\n",
+    "a:\n\tb: 1\n",
+    "a: 0123\n",
+    "a: 1_000\n",
+    "a: 1e5\n",
+    "a: 12:30\n",
+    "a: 2026-11-30T10:00:00Z\n",
+    "a: 'unterminated\n",
+    "a: b: c\n",
+    "a: >\n  x\n    more indented\n",
+    "a: 1\n  b: 2\n",
+    "a: x\n  b: continuation looks like a key\n",
+]
+
+
+@pytest.mark.parametrize("doc", REFUSED)
+def test_refuses_outside_the_subset(doc: str) -> None:
+    with pytest.raises(YamlSubsetError):
+        load_yaml(doc)
+
+
+def test_ambiguous_scalars_parse_when_quoted() -> None:
+    assert load_yaml("a: '0123'\nb: '12:30'") == {"a": "0123", "b": "12:30"}
+
+
+def test_frontmatter_split() -> None:
+    fm = parse_frontmatter("---\nname: x\ntags: [a]\n---\n# Body\ntext\n")
+    assert fm.meta == {"name": "x", "tags": ["a"]}
+    assert fm.body == "# Body\ntext\n"
+
+
+def test_frontmatter_absent_and_empty() -> None:
+    assert parse_frontmatter("# no fm\n").meta == {}
+    assert parse_frontmatter("---\n---\nbody").meta == {}
+
+
+def test_frontmatter_unterminated_or_not_mapping() -> None:
+    with pytest.raises(YamlSubsetError, match="no closing"):
+        parse_frontmatter("---\nname: x\n")
+    with pytest.raises(YamlSubsetError, match="not a mapping"):
+        parse_frontmatter("---\n- a\n---\n")
+
+
+def test_loads_json_tolerates_bom_and_bytes() -> None:
+    assert loads_json(b'\xef\xbb\xbf{"a": "x\ny"}') == {"a": "x\ny"}
+
+
+def test_dates_are_dates() -> None:
+    assert load_yaml("d: 2026-01-02") == {"d": dt.date(2026, 1, 2)}
+
+
+# Review round 1 (F6 to F8): each value is PyYAML's, or a refusal, never a third answer.
+PARITY_OR_REFUSE = [
+    *(
+        f"x: {v}\n"
+        for v in [
+            "-.5",
+            "+.5",
+            ".5",
+            "-0.5",
+            "+1.",
+            "1.",
+            "0xFF_FF",
+            ".1_0",
+            "1_0.5",
+            "1.0_0e+2",
+            "1.5E+3",
+            "1.5e3",
+            ".5e3",
+            ".5e+3",
+            "1e5",
+            "0o17",
+            "0b101",
+            "+0x1F",
+            "-0x1f",
+            "190:20:30",
+            "1:20.5",
+            "0123",
+            "00",
+            "012.5",
+            "-.inf",
+            "+.inf",
+            ".NaN",
+            "=",
+            "<<",
+            "2026-1-2",
+            "2026-01-02 10:00:00",
+            "1_000",
+            "+0",
+            "-0",
+            "0.",
+            "._1",
+            "1__2",
+        ]
+    ),
+    "+.5: x\n",
+    "-.5: x\n",
+    "[-.5, +.5]\n",
+    "- -.5\n- 0xFF_FF\n",
+]
+BLOCKS = (
+    [
+        f"x: {style}{chomp}\n{body}"
+        for style in "|>"
+        for chomp in ("", "-", "+")
+        for body in [
+            "  a\n",
+            "  a",
+            "  a\n\n",
+            "  a\n\n\n",
+            "  a\n  b\n",
+            "  a\n \n",
+            "\n  a\n",
+            "",
+        ]
+    ]
+    + [f"x: |{c}\n  a\ny: 1\n" for c in ("", "-", "+")]
+    + ["x: |+\n  a\n\ny: 1\n"]
+)
+
+
+@pytest.mark.parametrize("doc", PARITY_OR_REFUSE + BLOCKS)
+def test_value_is_pyyaml_or_refused(doc: str) -> None:
+    try:
+        want = yaml.safe_load(doc)
+    except yaml.YAMLError:
+        with pytest.raises(YamlSubsetError):
+            load_yaml(doc)
+        return
+    try:
+        got = load_yaml(doc)
+    except YamlSubsetError:
+        return
+    assert _same(got, want), (got, want)
+
+
+def _same(a: object, b: object) -> bool:
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict) and isinstance(b, dict):
+        return list(a) == list(b) and all(_same(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b, strict=True))
+    if isinstance(a, float) and isinstance(b, float) and math.isnan(a):
+        return math.isnan(b)
+    return a == b
