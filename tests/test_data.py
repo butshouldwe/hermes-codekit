@@ -531,10 +531,10 @@ def _escape_point(exc: BaseException) -> tuple[str, str]:
 
 
 def _allowed_escape(point: tuple[str, str]) -> bool:
-    """A RecursionError may leave codekit only before parsing starts.
+    """Where a RecursionError may leave codekit: before parsing starts.
 
     That is: outside codekit, in parse_frontmatter's splitting (it parses nothing
-    itself), or at load_yaml's first statement.
+    itself), or at load_yaml's first statement, which builds the stack error.
     """
     func, line = point
     return func in ("outside codekit", "parse_frontmatter") or (
@@ -551,18 +551,27 @@ def _floor(caller: Callable[[int, Callable[[], Any]], Any]) -> int:
     )
 
 
+# The README promise: only a stack within a few calls of Python's limit raises
+# RecursionError, and yaml.safe_load raises it there too. Catching it needs a call of
+# its own, so no handler can move that boundary to zero.
+_NEAR_LIMIT = 3
+
+
 @pytest.mark.parametrize("caller", _CALLERS, ids=["function", "callable"])
 @pytest.mark.parametrize(
-    "call",
+    ("call", "pyyaml"),
     [
-        lambda: load_yaml("\x00"),
-        lambda: parse_frontmatter("---\n\x00\n---\n"),
-        lambda: load_yaml(_seqs(5)),
+        (lambda: load_yaml("\x00"), lambda: yaml.safe_load("\x00")),
+        (lambda: parse_frontmatter("---\n\x00\n---\n"), lambda: yaml.safe_load("\x00")),
+        (lambda: load_yaml(_seqs(5)), lambda: yaml.safe_load(_seqs(5))),
+        (lambda: load_yaml("a"), lambda: yaml.safe_load("a")),
     ],
-    ids=["invalid-char", "frontmatter", "shallow"],
+    ids=["invalid-char", "frontmatter", "shallow", "plain"],
 )
-def test_no_recursion_error_escapes_near_the_limit(
-    caller: Callable[[int, Callable[[], Any]], Any], call: Callable[[], Any]
+def test_recursion_error_only_within_a_few_calls_of_the_limit(
+    caller: Callable[[int, Callable[[], Any]], Any],
+    call: Callable[[], Any],
+    pyyaml: Callable[[], Any],
 ) -> None:
     floor = _floor(caller)
     escapes = 0
@@ -570,5 +579,7 @@ def test_no_recursion_error_escapes_near_the_limit(
         kind, got = _outcome(caller, k, call)
         if kind == "recursion":
             escapes += 1
+            assert k >= floor - _NEAR_LIMIT, (k, floor)
             assert _allowed_escape(_escape_point(got)), (k, _escape_point(got))
-    assert 0 < escapes < 61, escapes  # the window reaches the limit and starts below it
+            assert _outcome(caller, k, pyyaml)[0] == "recursion", k
+    assert 0 < escapes <= _NEAR_LIMIT + 1, escapes
