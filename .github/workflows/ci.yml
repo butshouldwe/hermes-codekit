@@ -3,6 +3,8 @@ name: ci
 # Required status checks:
 #   ci / verify    lint, format, types, unit tests, benchmark smoke, stranger test
 #   ci / contract  tests against the real Hermes RPC stub and server
+# Report only (not required):
+#   ci / codspeed  CodSpeed measurement of the declared hot paths
 
 on:
   pull_request:
@@ -25,29 +27,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Toolchain (uv release binary, sha256-pinned)
-        env:
-          UV_VERSION: "0.11.17"
-          UV_SHA256: 0017ccecaeb4d431d7f93b583ebff0c5c38e00eb734fcf13d05f72ca419125fe
         run: |
-          set -euo pipefail
-          mkdir -p /tmp/uv
-          python3 - <<'EOF'
-          import hashlib, os, tarfile, urllib.request
-          v, want = os.environ["UV_VERSION"], os.environ["UV_SHA256"]
-          url = f"https://github.com/astral-sh/uv/releases/download/{v}/uv-x86_64-unknown-linux-gnu.tar.gz"
-          urllib.request.urlretrieve(url, "/tmp/uv/uv.tgz")
-          got = hashlib.sha256(open("/tmp/uv/uv.tgz", "rb").read()).hexdigest()
-          if got != want:
-              raise SystemExit(f"uv tarball sha256 {got} != pinned {want}")
-          with tarfile.open("/tmp/uv/uv.tgz") as t:
-              # Read the two known members by name; nothing else in the archive is written.
-              for name in ("uv", "uvx"):
-                  src = t.extractfile(f"uv-x86_64-unknown-linux-gnu/{name}")
-                  assert src is not None
-                  with open(f"/tmp/uv/{name}", "wb") as dst:
-                      dst.write(src.read())
-                  os.chmod(f"/tmp/uv/{name}", 0o755)
-          EOF
+          python3 ci/install_uv.py
           echo "/tmp/uv" >> "$GITHUB_PATH"
 
       - name: Sync (locked)
@@ -79,6 +60,34 @@ jobs:
           uv venv --quiet /tmp/stranger
           uv pip install --quiet --python /tmp/stranger/bin/python --no-deps /tmp/dist/*.whl
           cd /tmp && /tmp/stranger/bin/python "$GITHUB_WORKSPACE/ci/quickstart.py" "$GITHUB_WORKSPACE"
+
+  codspeed:
+    # Report only: measurement or upload problems never block a merge. CodSpeed
+    # receives this public repository's code through GitHub OIDC; no token is stored.
+    name: codspeed
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain (uv release binary, sha256-pinned)
+        run: |
+          python3 ci/install_uv.py
+          echo "/tmp/uv" >> "$GITHUB_PATH"
+
+      - name: Sync (locked)
+        run: uv sync --locked
+
+      - uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
+        with:
+          mode: simulation
+          run: uv run pytest -q -p no:cacheprovider bench --codspeed
 
   contract:
     # The official Hermes image, pinned by digest.
