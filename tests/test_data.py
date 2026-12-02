@@ -2,6 +2,9 @@
 
 import datetime as dt
 import math
+import sys
+from collections.abc import Callable
+from typing import Any
 
 import pytest
 import yaml
@@ -342,3 +345,65 @@ def test_implicit_key_span_limit(doc: str, accepted: bool) -> None:
 def test_overlong_integer_is_a_subset_error() -> None:
     with pytest.raises(YamlSubsetError, match="too long"):
         load_yaml("1" * 4301)
+
+
+# Issue #4: deep nesting. The subset caps nesting at a depth PyYAML always reaches,
+# and a stack that runs out anyway still surfaces as YamlSubsetError.
+def _seqs(n: int) -> str:
+    return "- " * n + "a"
+
+
+def _maps(n: int) -> str:
+    return "".join(" " * i + "k:\n" for i in range(n - 1)) + " " * (n - 1) + "k: 1\n"
+
+
+def _mixed(n: int) -> str:
+    """``n`` lines alternating ``k:`` (one mapping) and ``- k:`` (a sequence and a mapping)."""
+    lines, col = [], 0
+    for i in range(n):
+        lines.append(" " * col + ("k:" if i % 2 == 0 else "- k:"))
+        col += 2 if i % 2 == 0 else 4
+    return "\n".join([*lines[:-1], lines[-1] + " 1"]) + "\n"
+
+
+@pytest.mark.parametrize("make", [_seqs, _maps])
+def test_nesting_at_the_limit_matches_pyyaml(make: Callable[[int], str]) -> None:
+    doc = make(100)
+    test_value_is_pyyaml_or_refused(doc)
+    load_yaml(doc)
+
+
+@pytest.mark.parametrize("make", [_seqs, _maps])
+@pytest.mark.parametrize("depth", [101, 493, 2000])
+def test_nesting_past_the_limit_is_refused(make: Callable[[int], str], depth: int) -> None:
+    with pytest.raises(YamlSubsetError, match="nesting deeper than 100"):
+        load_yaml(make(depth))
+
+
+def test_mixed_nesting_counts_every_collection() -> None:
+    test_value_is_pyyaml_or_refused(_mixed(66))  # 99 collections
+    assert load_yaml(_mixed(66)) is not None
+    with pytest.raises(YamlSubsetError, match="nesting deeper than 100"):
+        load_yaml(_mixed(68))  # 102 collections
+
+
+def test_exhausted_stack_is_a_subset_error() -> None:
+    limit = sys.getrecursionlimit()
+
+    def deep(n: int) -> Any:
+        return deep(n - 1) if n else load_yaml(_seqs(90))
+
+    sys.setrecursionlimit(200)
+    try:
+        with pytest.raises(YamlSubsetError, match="stack"):
+            deep(50)
+    finally:
+        sys.setrecursionlimit(limit)
+
+
+def test_depth_counts_nesting_not_siblings() -> None:
+    wide = "".join(f"- k{i}:\n    - {i}\n" for i in range(300))
+    test_value_is_pyyaml_or_refused(wide)
+    assert len(load_yaml(wide)) == 300
+    wide_map = "".join(f"k{i}:\n  j: [{i}]\n" for i in range(300))
+    assert len(load_yaml(wide_map)) == 300

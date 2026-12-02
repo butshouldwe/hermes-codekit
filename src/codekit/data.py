@@ -219,6 +219,12 @@ def _flow_seq(text: str, line: int) -> list[Any]:
 # --- block parser ----------------------------------------------------------------------
 
 
+# PyYAML recurses once or more per nested collection and fails with RecursionError at a
+# depth that depends on the caller's stack (about 490 nested lists at the default limit).
+# The subset stops well short of that, so it never returns a value where PyYAML fails.
+_MAX_DEPTH = 100
+
+
 class _Parser:
     def __init__(self, text: str) -> None:
         if text.startswith("\ufeff"):
@@ -243,6 +249,12 @@ class _Parser:
         self.final_newline = text.endswith("\n")
         self.lines = (text[:-1] if self.final_newline else text).split("\n")
         self.i = 0
+        self.depth = 0
+
+    def _enter(self) -> None:
+        self.depth += 1
+        if self.depth > _MAX_DEPTH:
+            raise YamlSubsetError(self.i + 1, f"nesting deeper than {_MAX_DEPTH} collections")
 
     def _indent(self, raw: str) -> int:
         stripped = raw.lstrip(" ")
@@ -299,6 +311,7 @@ class _Parser:
         return self.inline(content, indent, line)
 
     def mapping(self, indent: int) -> dict[Any, Any]:
+        self._enter()
         result: dict[Any, Any] = {}
         while not self.eof():
             ind, content = self.current()
@@ -315,9 +328,11 @@ class _Parser:
                 raise YamlSubsetError(line, f"duplicate key {key!r}")
             self.i += 1
             result[key] = self.value(rest, indent, line, seq_same_indent=True)
+        self.depth -= 1
         return result
 
     def sequence(self, indent: int) -> list[Any]:
+        self._enter()
         result: list[Any] = []
         while not self.eof():
             ind, content = self.current()
@@ -341,6 +356,7 @@ class _Parser:
                 continue
             self.i += 1
             result.append(self.value(rest, indent, line, seq_same_indent=False))
+        self.depth -= 1
         return result
 
     def value(self, rest: str, parent: int, line: int, *, seq_same_indent: bool) -> Any:
@@ -499,7 +515,11 @@ def _split_key(content: str, line: int) -> tuple[Any, str] | None:
 
 def load_yaml(text: str) -> Any:
     """Parse one YAML document in the supported subset (see the module docstring)."""
-    return _Parser(text).document()
+    try:
+        return _Parser(text).document()
+    except RecursionError:
+        # The caller's own stack was already deep; the line is not known.
+        raise YamlSubsetError(0, "nesting ran out of Python stack") from None
 
 
 @dataclass(frozen=True, slots=True)
