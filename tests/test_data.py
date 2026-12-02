@@ -1,7 +1,12 @@
 """YAML subset: differential against PyYAML ``safe_load`` (test-only dependency)."""
 
 import datetime as dt
+import linecache
 import math
+import sys
+from collections.abc import Callable
+from types import FrameType
+from typing import Any
 
 import pytest
 import yaml
@@ -342,3 +347,239 @@ def test_implicit_key_span_limit(doc: str, accepted: bool) -> None:
 def test_overlong_integer_is_a_subset_error() -> None:
     with pytest.raises(YamlSubsetError, match="too long"):
         load_yaml("1" * 4301)
+
+
+# Issue #4: deep nesting. The subset caps nesting at a depth PyYAML always reaches,
+# and a stack that runs out anyway still surfaces as YamlSubsetError.
+def _seqs(n: int) -> str:
+    return "- " * n + "a"
+
+
+def _maps(n: int) -> str:
+    return "".join(" " * i + "k:\n" for i in range(n - 1)) + " " * (n - 1) + "k: 1\n"
+
+
+def _mixed(n: int) -> str:
+    """``n`` lines alternating ``k:`` (one mapping) and ``- k:`` (a sequence and a mapping)."""
+    lines, col = [], 0
+    for i in range(n):
+        lines.append(" " * col + ("k:" if i % 2 == 0 else "- k:"))
+        col += 2 if i % 2 == 0 else 4
+    return "\n".join([*lines[:-1], lines[-1] + " 1"]) + "\n"
+
+
+@pytest.mark.parametrize("make", [_seqs, _maps])
+def test_nesting_at_the_limit_matches_pyyaml(make: Callable[[int], str]) -> None:
+    doc = make(100)
+    test_value_is_pyyaml_or_refused(doc)
+    load_yaml(doc)
+
+
+@pytest.mark.parametrize("make", [_seqs, _maps])
+@pytest.mark.parametrize("depth", [101, 493, 2000])
+def test_nesting_past_the_limit_is_refused(make: Callable[[int], str], depth: int) -> None:
+    with pytest.raises(YamlSubsetError, match="nesting deeper than 100"):
+        load_yaml(make(depth))
+
+
+def test_mixed_nesting_counts_every_collection() -> None:
+    test_value_is_pyyaml_or_refused(_mixed(66))  # 99 collections
+    assert load_yaml(_mixed(66)) is not None
+    with pytest.raises(YamlSubsetError, match="nesting deeper than 100"):
+        load_yaml(_mixed(68))  # 102 collections
+
+
+def test_exhausted_stack_is_a_subset_error() -> None:
+    limit = sys.getrecursionlimit()
+
+    def deep(n: int) -> Any:
+        return deep(n - 1) if n else load_yaml(_seqs(90))
+
+    sys.setrecursionlimit(200)
+    try:
+        with pytest.raises(YamlSubsetError, match="stack"):
+            deep(50)
+    finally:
+        sys.setrecursionlimit(limit)
+
+
+def test_depth_counts_nesting_not_siblings() -> None:
+    wide = "".join(f"- k{i}:\n    - {i}\n" for i in range(300))
+    test_value_is_pyyaml_or_refused(wide)
+    assert len(load_yaml(wide)) == 300
+    wide_map = "".join(f"k{i}:\n  j: [{i}]\n" for i in range(300))
+    assert len(load_yaml(wide_map)) == 300
+
+
+# Review of #5: flow collections count toward the cap, and a caller whose stack is
+# already deep gets a refusal wherever PyYAML could run out of stack.
+def _flow_tail(n: int, flow: str = "[a]") -> str:
+    return "- " * (n - 1) + flow
+
+
+@pytest.mark.parametrize("flow", ["[a]", "[]", "{}"])
+def test_flow_collections_count_toward_the_cap(flow: str) -> None:
+    test_value_is_pyyaml_or_refused(_flow_tail(100, flow))
+    load_yaml(_flow_tail(100, flow))
+    with pytest.raises(YamlSubsetError, match="nesting deeper than 100"):
+        load_yaml(_flow_tail(101, flow))
+    with pytest.raises(YamlSubsetError, match="nesting deeper than 100"):
+        parse_frontmatter("---\nk:\n  " + "- " * 99 + flow + "\n---\n")
+
+
+def _frames() -> int:
+    frame: FrameType | None = sys._getframe()
+    n = 0
+    while frame is not None:
+        n, frame = n + 1, frame.f_back
+    return n
+
+
+def _at_depth(target: int, fn: Callable[[], Any]) -> Any:
+    """Call ``fn`` with the stack ``target`` frames deep (as counted from here)."""
+
+    def down(k: int) -> Any:
+        return down(k - 1) if k else fn()
+
+    return down(max(target - _frames(), 0))
+
+
+def test_deep_caller_stack_is_refused_where_pyyaml_fails() -> None:
+    doc = _seqs(100)
+    at = sys.getrecursionlimit() - 205  # PyYAML needs about 215 frames for 100 levels
+    with pytest.raises(RecursionError):
+        _at_depth(at, lambda: yaml.safe_load(doc))
+    with pytest.raises(YamlSubsetError, match="stack"):
+        _at_depth(at, lambda: load_yaml(doc))
+
+
+@pytest.mark.parametrize("make", [_seqs, _maps, _flow_tail])
+def test_parity_at_every_caller_depth(make: Callable[[int], str]) -> None:
+    doc = make(100)
+    accepted = 0
+    for at in range(0, sys.getrecursionlimit() - 20, 9):
+        try:
+            got = _at_depth(at, lambda: load_yaml(doc))
+        except YamlSubsetError:
+            continue
+        accepted += 1
+        assert _at_depth(at, lambda: yaml.safe_load(doc)) == got, at
+    assert accepted > 20, accepted
+
+
+# Review round 2 of #5: the stack check measures the real remaining budget (a caller
+# recursing through __call__ uses more than its frame chain shows), and building the
+# parser is inside the RecursionError handler.
+class _CallableCaller:
+    def __call__(self, k: int, fn: Callable[[], Any]) -> Any:
+        return self(k - 1, fn) if k else fn()
+
+
+def _plain_caller(k: int, fn: Callable[[], Any]) -> Any:
+    return _plain_caller(k - 1, fn) if k else fn()
+
+
+_CALLERS = [_plain_caller, _CallableCaller()]
+
+
+def _outcome(caller: Callable[[int, Callable[[], Any]], Any], k: int, fn: Callable[[], Any]) -> Any:
+    try:
+        return ("ok", caller(k, fn))
+    except YamlSubsetError:
+        return ("refused", None)
+    except RecursionError as exc:
+        return ("recursion", exc)
+
+
+@pytest.mark.parametrize("caller", _CALLERS, ids=["function", "callable"])
+@pytest.mark.parametrize("make", [_seqs, _maps, _flow_tail, _mixed])
+def test_parity_at_every_caller_depth_for_every_caller(
+    caller: Callable[[int, Callable[[], Any]], Any], make: Callable[[int], str]
+) -> None:
+    doc = make(66 if make is _mixed else 100)
+    accepted = 0
+    for k in range(0, sys.getrecursionlimit(), 3):
+        kind, got = _outcome(caller, k, lambda: load_yaml(doc))
+        if kind != "ok":
+            continue
+        accepted += 1
+        assert _outcome(caller, k, lambda: yaml.safe_load(doc)) == ("ok", got), k
+    assert accepted > 50, accepted
+
+
+def test_callable_caller_never_parses_where_pyyaml_fails() -> None:
+    doc, caller = _seqs(100), _CallableCaller()
+    pyyaml_fails = [
+        k
+        for k in range(sys.getrecursionlimit())
+        if _outcome(caller, k, lambda: yaml.safe_load(doc))[0] == "recursion"
+    ]
+    assert pyyaml_fails
+    for k in range(pyyaml_fails[0], sys.getrecursionlimit()):
+        assert _outcome(caller, k, lambda: load_yaml(doc))[0] != "ok", k
+
+
+def _escape_point(exc: BaseException) -> tuple[str, str]:
+    """The function and source line where a RecursionError stopped inside codekit."""
+    tb, last = exc.__traceback__, ("outside codekit", "")
+    while tb is not None:
+        code = tb.tb_frame.f_code
+        if code.co_filename.endswith("codekit/data.py"):
+            last = (code.co_name, linecache.getline(code.co_filename, tb.tb_lineno).strip())
+        tb = tb.tb_next
+    return last
+
+
+def _allowed_escape(point: tuple[str, str]) -> bool:
+    """Where a RecursionError may leave codekit: before parsing starts.
+
+    That is: outside codekit, in parse_frontmatter's splitting (it parses nothing
+    itself), or at load_yaml's first statement, which builds the stack error.
+    """
+    func, line = point
+    return func in ("outside codekit", "parse_frontmatter") or (
+        func == "load_yaml" and line.startswith("stack_error = ")
+    )
+
+
+def _floor(caller: Callable[[int, Callable[[], Any]], Any]) -> int:
+    """The smallest caller depth at which even a trivial call runs out of stack."""
+    return next(
+        k
+        for k in range(sys.getrecursionlimit())
+        if _outcome(caller, k, lambda: None)[0] == "recursion"
+    )
+
+
+# The README promise: only a stack within a few calls of Python's limit raises
+# RecursionError, and yaml.safe_load raises it there too. Catching it needs a call of
+# its own, so no handler can move that boundary to zero.
+_NEAR_LIMIT = 3
+
+
+@pytest.mark.parametrize("caller", _CALLERS, ids=["function", "callable"])
+@pytest.mark.parametrize(
+    ("call", "pyyaml"),
+    [
+        (lambda: load_yaml("\x00"), lambda: yaml.safe_load("\x00")),
+        (lambda: parse_frontmatter("---\n\x00\n---\n"), lambda: yaml.safe_load("\x00")),
+        (lambda: load_yaml(_seqs(5)), lambda: yaml.safe_load(_seqs(5))),
+        (lambda: load_yaml("a"), lambda: yaml.safe_load("a")),
+    ],
+    ids=["invalid-char", "frontmatter", "shallow", "plain"],
+)
+def test_recursion_error_only_within_a_few_calls_of_the_limit(
+    caller: Callable[[int, Callable[[], Any]], Any],
+    call: Callable[[], Any],
+    pyyaml: Callable[[], Any],
+) -> None:
+    floor = _floor(caller)
+    escapes = 0
+    for k in range(floor - 60, floor + 1):
+        kind, got = _outcome(caller, k, call)
+        if kind == "recursion":
+            escapes += 1
+            assert k >= floor - _NEAR_LIMIT, (k, floor)
+            assert _allowed_escape(_escape_point(got)), (k, _escape_point(got))
+            assert _outcome(caller, k, pyyaml)[0] == "recursion", k
+    assert 0 < escapes <= _NEAR_LIMIT + 1, escapes

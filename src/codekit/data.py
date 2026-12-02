@@ -219,6 +219,12 @@ def _flow_seq(text: str, line: int) -> list[Any]:
 # --- block parser ----------------------------------------------------------------------
 
 
+# PyYAML recurses once or more per nested collection and fails with RecursionError at a
+# depth that depends on the caller's stack (about 490 nested lists at the default limit).
+# The subset stops well short of that, so it never returns a value where PyYAML fails.
+_MAX_DEPTH = 100
+
+
 class _Parser:
     def __init__(self, text: str) -> None:
         if text.startswith("\ufeff"):
@@ -243,6 +249,14 @@ class _Parser:
         self.final_newline = text.endswith("\n")
         self.lines = (text[:-1] if self.final_newline else text).split("\n")
         self.i = 0
+        self.depth = 0
+        self.max_depth = 0
+
+    def _enter(self) -> None:
+        self.depth += 1
+        self.max_depth = max(self.max_depth, self.depth)
+        if self.depth > _MAX_DEPTH:
+            raise YamlSubsetError(self.i + 1, f"nesting deeper than {_MAX_DEPTH} collections")
 
     def _indent(self, raw: str) -> int:
         stripped = raw.lstrip(" ")
@@ -299,6 +313,7 @@ class _Parser:
         return self.inline(content, indent, line)
 
     def mapping(self, indent: int) -> dict[Any, Any]:
+        self._enter()
         result: dict[Any, Any] = {}
         while not self.eof():
             ind, content = self.current()
@@ -315,9 +330,11 @@ class _Parser:
                 raise YamlSubsetError(line, f"duplicate key {key!r}")
             self.i += 1
             result[key] = self.value(rest, indent, line, seq_same_indent=True)
+        self.depth -= 1
         return result
 
     def sequence(self, indent: int) -> list[Any]:
+        self._enter()
         result: list[Any] = []
         while not self.eof():
             ind, content = self.current()
@@ -341,6 +358,7 @@ class _Parser:
                 continue
             self.i += 1
             result.append(self.value(rest, indent, line, seq_same_indent=False))
+        self.depth -= 1
         return result
 
     def value(self, rest: str, parent: int, line: int, *, seq_same_indent: bool) -> Any:
@@ -364,9 +382,14 @@ class _Parser:
             _after_quoted(after, line)
             return value
         if rest[0] == "[":
-            return _flow_seq(_strip_comment(rest), line)
+            self._enter()  # a flow sequence is one more level; nested flow is refused
+            items = _flow_seq(_strip_comment(rest), line)
+            self.depth -= 1
+            return items
         if rest[0] == "{":
             if _strip_comment(rest).replace(" ", "") == "{}":
+                self._enter()
+                self.depth -= 1
                 return {}
             raise YamlSubsetError(line, "non-empty flow mappings are unsupported")
         text = _strip_comment(rest)
@@ -499,7 +522,39 @@ def _split_key(content: str, line: int) -> tuple[Any, str] | None:
 
 def load_yaml(text: str) -> Any:
     """Parse one YAML document in the supported subset (see the module docstring)."""
-    return _Parser(text).document()
+    # Built first: near the recursion limit, constructing it later would itself overflow.
+    # From here on, only YamlSubsetError leaves this function.
+    stack_error = YamlSubsetError(0, "nesting ran out of Python stack")
+    try:
+        parser = _Parser(text)
+        value = parser.document()
+        # PyYAML needs about 2.15 levels of Python stack per nested collection plus about
+        # 15 (measured for block, compact, flow and mixed nesting on CPython 3.11 to
+        # 3.14). With a deep caller it can run out where the subset did not, so refuse
+        # unless the stack still has room for a generous bound on that need.
+        room = _stack_has_room(3 * parser.max_depth + 50)
+    except RecursionError:
+        # The caller's own stack was already deep; the line is not known.
+        raise stack_error from None
+    if not room:
+        raise YamlSubsetError(0, "nesting too deep for the remaining Python stack")
+    return value
+
+
+def _stack_has_room(levels: int) -> bool:
+    """Whether ``levels`` more nested Python calls fit under the recursion limit.
+
+    Probing measures the real remaining budget. Counting frames does not: a caller that
+    recurses through ``__call__`` uses more budget than its frame chain shows.
+    """
+
+    def down(k: int) -> bool:
+        return down(k - 1) if k else True
+
+    try:
+        return down(levels)
+    except RecursionError:
+        return False
 
 
 @dataclass(frozen=True, slots=True)
