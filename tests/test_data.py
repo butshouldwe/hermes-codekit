@@ -224,3 +224,121 @@ def test_other_line_breaks_keep_pyyaml_parity(doc: str) -> None:
 
 def test_crlf_still_parses() -> None:
     assert load_yaml("a: 1\r\nb: 2\r\n") == {"a": 1, "b": 2}
+
+
+# Whitespace and comments where the subset used to differ from PyYAML without refusing:
+# YAML whitespace is space and tab only, a whitespace-only line inside a literal block
+# keeps its spaces past the block indent, and a comment ends a plain scalar.
+PARITY = [
+    "x: |\n  a\n    \n  b\n",
+    "x: |\n  a\n   \n",
+    "x: |+\n  a\n     \n",
+    "x: |\n  a\n    \ny: 1\n",
+    "x: |\n    \n  a\n",
+    "x: |\n     \n",
+    "x: >\n  a\n    \n  b\n",
+    "x: value\u00a0\n",
+    "x: \u00a0value\n",
+    "x: a\u2003\n",
+    "- \u00a0\n",
+    "\u00a0\n",
+    "x: [a\u00a0, b]\n",
+    "x: a # comment\n  b\n",
+    "- a # comment\n  b\n",
+    "x: a\n  b # comment\n  c\n",
+    "x: |+\n     \n",
+    "x: |\n   \n  a\n",
+    "x: |\n  \n  a\n",
+    "x: |\n  a\n \t\n",
+    "x: '\u00a0'\n",
+    "x: a\n\u00a0\n",
+]
+
+
+@pytest.mark.parametrize("doc", PARITY)
+def test_whitespace_and_comment_parity(doc: str) -> None:
+    test_value_is_pyyaml_or_refused(doc)
+
+
+def test_literal_block_keeps_spaces_past_its_indent() -> None:
+    assert load_yaml("x: |\n  a\n    \n  b\n") == {"x": "a\n  \nb\n"}
+
+
+def test_non_breaking_space_is_content() -> None:
+    assert load_yaml("x: value\u00a0\n") == {"x": "value\u00a0"}
+
+
+def test_comment_ends_a_plain_scalar() -> None:
+    with pytest.raises(YamlSubsetError, match="comment"):
+        load_yaml("x: a # comment\n  b\n")
+
+
+# Review round 2: inputs that returned a value where PyYAML returns another or raises.
+ROUND2 = [
+    "? :\u00a0",
+    "? a\n",
+    "x: -\n \u00a0",
+    "x: 2000-01-01\n  00:00:00\n",
+    "[\u00a0[]]",
+    "x: [a, b{c}]\n",
+    "\v!",
+    "x: a\x00\n",
+    "x: '\x07'\n",
+    "a\t",
+    "\t\n",
+    "---\t",
+    "x: a\t\n",
+    "x: 'a\tb'\n",
+    "x: a\n  b\t\n",
+    "x: 1\n\t\ny: 2\n",
+    '"\\ud800\\udc00"',
+    'x: "\\uDBFF\\uDFFF"\n',
+    ".nan: a\n.nan: b\n",
+    "- .nan\n- .nan\n",
+    "x: |\n  a\tb\n",
+    "# a\tb\nx: 1\n",
+]
+
+
+@pytest.mark.parametrize("doc", ROUND2)
+def test_round2_parity(doc: str) -> None:
+    test_value_is_pyyaml_or_refused(doc)
+
+
+def test_tabs_kept_in_block_scalars_and_comments() -> None:
+    assert load_yaml("x: |\n  a\tb\n") == {"x": "a\tb\n"}
+    assert load_yaml("# a\tb\nx: 1\n") == {"x": 1}
+
+
+def test_repeated_nan_key_is_a_duplicate() -> None:
+    with pytest.raises(YamlSubsetError, match="duplicate key"):
+        load_yaml(".nan: a\n.nan: b\n")
+
+
+# Review round 3: PyYAML's 1024-character implicit-key limit, and over-long integers.
+KEY_SPANS = [
+    ("a" * 1024 + ": 1\n", True),
+    ("a" * 1025 + ": 1\n", False),
+    ("a" + " " * 1023 + ":\n", True),
+    ("a" + " " * 1024 + ":\n", False),
+    ('"' + "a" * 1022 + '": 1\n', True),
+    ('"' + "a" * 1023 + '": 1\n', False),
+    ("- " + "a" * 1024 + ": 1\n", True),
+    ("- " + "a" * 1025 + ": 1\n", False),
+    ("x:\n  " + "a" * 1025 + ": 1\n", False),
+]
+
+
+@pytest.mark.parametrize(("doc", "accepted"), KEY_SPANS)
+def test_implicit_key_span_limit(doc: str, accepted: bool) -> None:
+    test_value_is_pyyaml_or_refused(doc)
+    if accepted:
+        load_yaml(doc)
+    else:
+        with pytest.raises(YamlSubsetError, match="1024"):
+            load_yaml(doc)
+
+
+def test_overlong_integer_is_a_subset_error() -> None:
+    with pytest.raises(YamlSubsetError, match="too long"):
+        load_yaml("1" * 4301)
