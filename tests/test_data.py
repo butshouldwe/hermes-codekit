@@ -4,6 +4,7 @@ import datetime as dt
 import math
 import sys
 from collections.abc import Callable
+from types import FrameType
 from typing import Any
 
 import pytest
@@ -407,3 +408,59 @@ def test_depth_counts_nesting_not_siblings() -> None:
     assert len(load_yaml(wide)) == 300
     wide_map = "".join(f"k{i}:\n  j: [{i}]\n" for i in range(300))
     assert len(load_yaml(wide_map)) == 300
+
+
+# Review of #5: flow collections count toward the cap, and a caller whose stack is
+# already deep gets a refusal wherever PyYAML could run out of stack.
+def _flow_tail(n: int, flow: str = "[a]") -> str:
+    return "- " * (n - 1) + flow
+
+
+@pytest.mark.parametrize("flow", ["[a]", "[]", "{}"])
+def test_flow_collections_count_toward_the_cap(flow: str) -> None:
+    test_value_is_pyyaml_or_refused(_flow_tail(100, flow))
+    load_yaml(_flow_tail(100, flow))
+    with pytest.raises(YamlSubsetError, match="nesting deeper than 100"):
+        load_yaml(_flow_tail(101, flow))
+    with pytest.raises(YamlSubsetError, match="nesting deeper than 100"):
+        parse_frontmatter("---\nk:\n  " + "- " * 99 + flow + "\n---\n")
+
+
+def _frames() -> int:
+    frame: FrameType | None = sys._getframe()
+    n = 0
+    while frame is not None:
+        n, frame = n + 1, frame.f_back
+    return n
+
+
+def _at_depth(target: int, fn: Callable[[], Any]) -> Any:
+    """Call ``fn`` with the stack ``target`` frames deep (as counted from here)."""
+
+    def down(k: int) -> Any:
+        return down(k - 1) if k else fn()
+
+    return down(max(target - _frames(), 0))
+
+
+def test_deep_caller_stack_is_refused_where_pyyaml_fails() -> None:
+    doc = _seqs(100)
+    at = sys.getrecursionlimit() - 205  # PyYAML needs about 215 frames for 100 levels
+    with pytest.raises(RecursionError):
+        _at_depth(at, lambda: yaml.safe_load(doc))
+    with pytest.raises(YamlSubsetError, match="stack"):
+        _at_depth(at, lambda: load_yaml(doc))
+
+
+@pytest.mark.parametrize("make", [_seqs, _maps, _flow_tail])
+def test_parity_at_every_caller_depth(make: Callable[[int], str]) -> None:
+    doc = make(100)
+    accepted = 0
+    for at in range(0, sys.getrecursionlimit() - 20, 9):
+        try:
+            got = _at_depth(at, lambda: load_yaml(doc))
+        except YamlSubsetError:
+            continue
+        accepted += 1
+        assert _at_depth(at, lambda: yaml.safe_load(doc)) == got, at
+    assert accepted > 20, accepted

@@ -18,7 +18,9 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import re
+import sys
 from dataclasses import dataclass
+from types import FrameType
 from typing import Any
 
 from codekit.errors import YamlSubsetError
@@ -250,9 +252,11 @@ class _Parser:
         self.lines = (text[:-1] if self.final_newline else text).split("\n")
         self.i = 0
         self.depth = 0
+        self.max_depth = 0
 
     def _enter(self) -> None:
         self.depth += 1
+        self.max_depth = max(self.max_depth, self.depth)
         if self.depth > _MAX_DEPTH:
             raise YamlSubsetError(self.i + 1, f"nesting deeper than {_MAX_DEPTH} collections")
 
@@ -380,9 +384,14 @@ class _Parser:
             _after_quoted(after, line)
             return value
         if rest[0] == "[":
-            return _flow_seq(_strip_comment(rest), line)
+            self._enter()  # a flow sequence is one more level; nested flow is refused
+            items = _flow_seq(_strip_comment(rest), line)
+            self.depth -= 1
+            return items
         if rest[0] == "{":
             if _strip_comment(rest).replace(" ", "") == "{}":
+                self._enter()
+                self.depth -= 1
                 return {}
             raise YamlSubsetError(line, "non-empty flow mappings are unsupported")
         text = _strip_comment(rest)
@@ -515,11 +524,27 @@ def _split_key(content: str, line: int) -> tuple[Any, str] | None:
 
 def load_yaml(text: str) -> Any:
     """Parse one YAML document in the supported subset (see the module docstring)."""
+    parser = _Parser(text)
     try:
-        return _Parser(text).document()
+        value = parser.document()
     except RecursionError:
         # The caller's own stack was already deep; the line is not known.
         raise YamlSubsetError(0, "nesting ran out of Python stack") from None
+    # PyYAML needs about two frames per nested collection plus a fixed base (measured
+    # for block, compact and flow nesting); with a deep caller it can run out where the
+    # subset did not. Refuse wherever a generous bound on its need does not fit.
+    if _frames_in_use() + 3 * parser.max_depth + 50 > sys.getrecursionlimit():
+        raise YamlSubsetError(0, "nesting too deep for the remaining Python stack")
+    return value
+
+
+def _frames_in_use() -> int:
+    frame: FrameType | None = sys._getframe()
+    count = 0
+    while frame is not None:
+        count += 1
+        frame = frame.f_back
+    return count
 
 
 @dataclass(frozen=True, slots=True)
