@@ -313,3 +313,32 @@ def test_tabs_kept_in_block_scalars_and_comments() -> None:
 def test_repeated_nan_key_is_a_duplicate() -> None:
     with pytest.raises(YamlSubsetError, match="duplicate key"):
         load_yaml(".nan: a\n.nan: b\n")
+
+
+# Review round 3: PyYAML's 1024-character implicit-key limit, and over-long integers.
+KEY_SPANS = [
+    ("a" * 1024 + ": 1\n", True),
+    ("a" * 1025 + ": 1\n", False),
+    ("a" + " " * 1023 + ":\n", True),
+    ("a" + " " * 1024 + ":\n", False),
+    ('"' + "a" * 1022 + '": 1\n', True),
+    ('"' + "a" * 1023 + '": 1\n', False),
+    ("- " + "a" * 1024 + ": 1\n", True),
+    ("- " + "a" * 1025 + ": 1\n", False),
+    ("x:\n  " + "a" * 1025 + ": 1\n", False),
+]
+
+
+@pytest.mark.parametrize(("doc", "accepted"), KEY_SPANS)
+def test_implicit_key_span_limit(doc: str, accepted: bool) -> None:
+    test_value_is_pyyaml_or_refused(doc)
+    if accepted:
+        load_yaml(doc)
+    else:
+        with pytest.raises(YamlSubsetError, match="1024"):
+            load_yaml(doc)
+
+
+def test_overlong_integer_is_a_subset_error() -> None:
+    with pytest.raises(YamlSubsetError, match="too long"):
+        load_yaml("1" * 4301)

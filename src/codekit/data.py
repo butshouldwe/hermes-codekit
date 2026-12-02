@@ -83,7 +83,10 @@ def _resolve_plain(text: str, line: int) -> Any:
     if text in _FALSE:
         return False
     if _INT.fullmatch(text):
-        return int(text)
+        try:
+            return int(text)
+        except ValueError as exc:  # past sys.get_int_max_str_digits()
+            raise YamlSubsetError(line, f"integer too long: {exc}") from exc
     if _HEX.fullmatch(text):
         return int(text, 16)
     if _FLOAT.fullmatch(text):
@@ -459,6 +462,16 @@ def _fold(lines: list[str], line: int) -> str:
     return "".join(out)
 
 
+def _key_span(colon: int, line: int) -> None:
+    """Refuse an implicit key whose ':' sits more than 1024 characters past its start.
+
+    PyYAML stops treating text as a possible key after 1024 characters, so it rejects
+    such a line; ``colon`` counts source characters, quotes and spaces included.
+    """
+    if colon > 1024:
+        raise YamlSubsetError(line, "implicit key longer than 1024 characters")
+
+
 def _split_key(content: str, line: int) -> tuple[Any, str] | None:
     """``(key, rest)`` when ``content`` starts with a mapping key, else ``None``."""
     if content[:1] in "'\"":
@@ -467,6 +480,7 @@ def _split_key(content: str, line: int) -> tuple[Any, str] | None:
         except YamlSubsetError:
             return None
         if after.startswith(":") and after[1:2] in ("", " "):
+            _key_span(len(content) - len(after), line)
             return key, after[1:]
         return None
     for idx, ch in enumerate(content):
@@ -478,6 +492,7 @@ def _split_key(content: str, line: int) -> tuple[Any, str] | None:
                 return None
             if raw[0] in _KEY_START_REFUSED:
                 raise YamlSubsetError(line, f"unsupported key syntax {raw[:20]!r}")
+            _key_span(idx, line)
             return _resolve_plain(raw, line), content[idx + 1 :]
     return None
 
