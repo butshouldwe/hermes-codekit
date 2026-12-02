@@ -1,6 +1,7 @@
 """YAML subset: differential against PyYAML ``safe_load`` (test-only dependency)."""
 
 import datetime as dt
+import linecache
 import math
 import sys
 from collections.abc import Callable
@@ -464,3 +465,110 @@ def test_parity_at_every_caller_depth(make: Callable[[int], str]) -> None:
         accepted += 1
         assert _at_depth(at, lambda: yaml.safe_load(doc)) == got, at
     assert accepted > 20, accepted
+
+
+# Review round 2 of #5: the stack check measures the real remaining budget (a caller
+# recursing through __call__ uses more than its frame chain shows), and building the
+# parser is inside the RecursionError handler.
+class _CallableCaller:
+    def __call__(self, k: int, fn: Callable[[], Any]) -> Any:
+        return self(k - 1, fn) if k else fn()
+
+
+def _plain_caller(k: int, fn: Callable[[], Any]) -> Any:
+    return _plain_caller(k - 1, fn) if k else fn()
+
+
+_CALLERS = [_plain_caller, _CallableCaller()]
+
+
+def _outcome(caller: Callable[[int, Callable[[], Any]], Any], k: int, fn: Callable[[], Any]) -> Any:
+    try:
+        return ("ok", caller(k, fn))
+    except YamlSubsetError:
+        return ("refused", None)
+    except RecursionError as exc:
+        return ("recursion", exc)
+
+
+@pytest.mark.parametrize("caller", _CALLERS, ids=["function", "callable"])
+@pytest.mark.parametrize("make", [_seqs, _maps, _flow_tail, _mixed])
+def test_parity_at_every_caller_depth_for_every_caller(
+    caller: Callable[[int, Callable[[], Any]], Any], make: Callable[[int], str]
+) -> None:
+    doc = make(66 if make is _mixed else 100)
+    accepted = 0
+    for k in range(0, sys.getrecursionlimit(), 3):
+        kind, got = _outcome(caller, k, lambda: load_yaml(doc))
+        if kind != "ok":
+            continue
+        accepted += 1
+        assert _outcome(caller, k, lambda: yaml.safe_load(doc)) == ("ok", got), k
+    assert accepted > 50, accepted
+
+
+def test_callable_caller_never_parses_where_pyyaml_fails() -> None:
+    doc, caller = _seqs(100), _CallableCaller()
+    pyyaml_fails = [
+        k
+        for k in range(sys.getrecursionlimit())
+        if _outcome(caller, k, lambda: yaml.safe_load(doc))[0] == "recursion"
+    ]
+    assert pyyaml_fails
+    for k in range(pyyaml_fails[0], sys.getrecursionlimit()):
+        assert _outcome(caller, k, lambda: load_yaml(doc))[0] != "ok", k
+
+
+def _escape_point(exc: BaseException) -> tuple[str, str]:
+    """The function and source line where a RecursionError stopped inside codekit."""
+    tb, last = exc.__traceback__, ("outside codekit", "")
+    while tb is not None:
+        code = tb.tb_frame.f_code
+        if code.co_filename.endswith("codekit/data.py"):
+            last = (code.co_name, linecache.getline(code.co_filename, tb.tb_lineno).strip())
+        tb = tb.tb_next
+    return last
+
+
+def _allowed_escape(point: tuple[str, str]) -> bool:
+    """A RecursionError may leave codekit only before parsing starts.
+
+    That is: outside codekit, in parse_frontmatter's splitting (it parses nothing
+    itself), or at load_yaml's first statement.
+    """
+    func, line = point
+    return func in ("outside codekit", "parse_frontmatter") or (
+        func == "load_yaml" and line.startswith("stack_error = ")
+    )
+
+
+def _floor(caller: Callable[[int, Callable[[], Any]], Any]) -> int:
+    """The smallest caller depth at which even a trivial call runs out of stack."""
+    return next(
+        k
+        for k in range(sys.getrecursionlimit())
+        if _outcome(caller, k, lambda: None)[0] == "recursion"
+    )
+
+
+@pytest.mark.parametrize("caller", _CALLERS, ids=["function", "callable"])
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: load_yaml("\x00"),
+        lambda: parse_frontmatter("---\n\x00\n---\n"),
+        lambda: load_yaml(_seqs(5)),
+    ],
+    ids=["invalid-char", "frontmatter", "shallow"],
+)
+def test_no_recursion_error_escapes_near_the_limit(
+    caller: Callable[[int, Callable[[], Any]], Any], call: Callable[[], Any]
+) -> None:
+    floor = _floor(caller)
+    escapes = 0
+    for k in range(floor - 60, floor + 1):
+        kind, got = _outcome(caller, k, call)
+        if kind == "recursion":
+            escapes += 1
+            assert _allowed_escape(_escape_point(got)), (k, _escape_point(got))
+    assert 0 < escapes < 61, escapes  # the window reaches the limit and starts below it
