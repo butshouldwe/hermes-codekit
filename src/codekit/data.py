@@ -108,16 +108,25 @@ def loads_json(text: str | bytes) -> Any:
 
 
 def _complete_before(text: str, stop: int) -> int:
-    """How many documents end, whitespace-separated, before ``stop``."""
-    count, pos = 0, _skip_ws(text, 1 if text.startswith("\ufeff") else 0)
+    """How many documents end, whitespace-separated, before ``stop``.
+
+    Uses the same checks as ``loads_json_stream``, so a malformed-number prefix such as
+    the ``1`` of ``1e+`` is not counted as a document.
+    """
+    prefix = text[:stop]
+    start = 1 if prefix.startswith("\ufeff") else 0
+    count, pos = 0, _skip_ws(prefix, start)
     while pos < stop:
         try:
-            _, end = _DECODER.raw_decode(text[:stop], pos)
-        except (ValueError, RecursionError):
+            _, end = _decode_one(prefix, pos, start, count)
+        except JsonError:
             break
-        if end >= stop:
-            break
-        count, pos = count + 1, _skip_ws(text, end)
+        if end >= stop and prefix[pos] in _NUMBER_START:
+            break  # the bad byte may continue this number
+        count += 1
+        if end >= stop or _skip_ws(prefix, end) == end:
+            break  # the next document starts at the bad byte, or with no whitespace
+        pos = _skip_ws(prefix, end)
     return count
 
 

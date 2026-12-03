@@ -166,9 +166,34 @@ def test_trailing_text_is_not_called_a_document() -> None:
 
 
 @pytest.mark.parametrize(
-    ("raw", "index"), [(b"\xff", 0), (b'{}\n"\xff"', 1), (b"[1]\n[2]\n12\xff", 2), (b"[1] \xff", 1)]
+    ("raw", "index"),
+    [
+        (b"\xff", 0),
+        (b'{}\n"\xff"', 1),
+        (b"[1]\n[2]\n12\xff", 2),
+        (b"[1] \xff", 1),
+        (b"1e+\xff", 0),
+        (b"{}\n-1e+\xff", 1),
+        (b"-01\xff", 0),
+        (b"{}\xff", 1),
+        (b"true\xff", 1),
+        (b"12\xff", 0),
+        (b'\xef\xbb\xbf{}\n"\xff"', 1),
+    ],
 )
 def test_invalid_utf8_names_its_document(raw: bytes, index: int) -> None:
     with pytest.raises(JsonError, match=f"^document {index}: input is not UTF-8") as info:
         loads_json_stream(raw)
     assert info.value.document == index
+
+
+def test_invalid_utf8_position_indexes_the_decoded_text() -> None:
+    with pytest.raises(JsonError) as info:
+        loads_json_stream(b'{}\n"\xe9\xff"')
+    assert (info.value.document, info.value.pos, info.value.lineno, info.value.colno) == (
+        1,
+        4,
+        2,
+        2,
+    )
+    assert info.value.doc == '{}\n"\ufffd\ufffd"'
