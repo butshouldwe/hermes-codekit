@@ -26,6 +26,7 @@ body:
         - codekit.data
         - codekit.hermes.kanban
         - codekit.compat
+        - codekit.survey
         - Something else
     validations:
       required: true

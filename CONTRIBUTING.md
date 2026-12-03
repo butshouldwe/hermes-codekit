@@ -31,6 +31,8 @@ suite against a real Hermes checkout (`ci/contract.sh`, see `AGENTS.md`).
   claim names the recorded run it comes from.
 - A new benchmark needs an entry in `bench/hot-paths.json` with its
   provenance. Tool and network calls get contract tests, not benchmarks.
+- A proposal for a new helper cites counts from `python -m codekit.survey`
+  where it can.
 - Keep the core free of runtime dependencies.
 - A change under `src/` raises `__version__` in `src/codekit/__init__.py`:
   the patch number for a fix, the minor number for a new helper. CI checks
