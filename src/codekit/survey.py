@@ -7,10 +7,34 @@ is ``--home``, else ``HERMES_HOME``, else ``~/.hermes``.
 A cell is one ``execute_code`` tool call that has a stored result with a ``status``. It
 fails when that status is not ``success``. Each cell is sorted into families by what its
 code does, such as YAML parsing, git or HTTP; a cell can be in several families, or in
-none (unclassified). A family's score is its failures times the distinct sessions that ran
-it, so a failure many sessions share ranks above one session's long streak. Families
-codekit covers are marked, so the families that rank high and are not covered show which
-helpers would help most.
+none (unclassified). Families codekit covers are marked, so the families that rank high
+and are not covered show which helpers would help most.
+
+Ranking
+-------
+A failure is *preventable* unless its shown exception label is in ``AGENT_CODE_ERRORS``
+(``NameError``, ``AssertionError``, ``SyntaxError`` and the like). Those come from the
+cell's own code, so no helper can prevent them. ``(other)``, ``(none)``, ``(timeout)`` and
+``(interrupted)`` count as preventable. A family's score is its preventable failures times
+the distinct sessions that had a preventable failure in that family, so a failure many
+sessions share ranks above one session's long streak. Families are ranked by score.
+
+Guard bypass
+------------
+A cell *bypasses* Hermes's guards when its code calls a process or shell directly
+(``subprocess.run(...)``, ``os.system(...)``, ``os.exec*(...)``, ``pty.spawn(...)`` and
+the others in ``BYPASS``) instead of using the ``terminal`` tool. Such a cell skips Hermes
+approvals and ``pre_tool_call`` hooks even when it succeeds. A call is required:
+``import subprocess`` alone, or ``from subprocess import run``, does not count.
+
+Cost of a failure
+-----------------
+Within one session, cells are ordered by call time. A failed cell's *retries* is the
+number of cells after it, up to and including the next successful cell, so a fix on the
+very next cell is 1. A failed cell with no later successful cell in the session is
+*unrecovered*. Only cells inside the window count, so a success after the window ends does
+not recover a failure. Per family the survey shows the mean retries over recovered
+preventable failures, and the number of unrecovered failures (preventable or not).
 
 Privacy contract
 ----------------
@@ -20,6 +44,7 @@ The output is counts only, so you can share it.
   nothing, except the JSON file you name with ``--json``.
 - The text and JSON output never contain cell code, cell output, file paths, session ids,
   profile names, user names or host names. All profiles are added together.
+- The ranking, guard-bypass and cost-of-failure figures are counts and means of counts.
 - An exception class name is shown only when it is a Python built-in exception, a codekit
   error, or on the short standard-library allowlist in ``STDLIB_EXCEPTIONS``. Any other
   name, such as a class from your own code, is counted as ``(other)``.
@@ -48,7 +73,7 @@ from typing import Any
 
 from codekit import __version__, errors
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 ISSUE_URL = "https://github.com/butshouldwe/hermes-codekit/issues/new?template=survey.yml"
 
 
@@ -150,6 +175,29 @@ CODEKIT_EXCEPTIONS = frozenset(
 )
 ALLOWED_EXCEPTIONS = BUILTIN_EXCEPTIONS | STDLIB_EXCEPTIONS | CODEKIT_EXCEPTIONS
 
+# Failures that come from the cell's own code: a name it never defined, its own assert,
+# code that does not parse. A library helper cannot prevent them, so they do not count
+# towards a family's score. Every name here is a built-in, so it is always shown.
+AGENT_CODE_ERRORS = frozenset(
+    {
+        "NameError",
+        "UnboundLocalError",
+        "AssertionError",
+        "SyntaxError",
+        "IndentationError",
+        "TabError",
+    }
+)
+
+# A direct process or shell call, which skips the terminal tool and so Hermes's approvals
+# and hooks. A call is required: an import, or a mention without "(", does not count.
+BYPASS = re.compile(
+    r"\bsubprocess\.(run|Popen|call|check_call|check_output|getoutput|getstatusoutput)\s*\("
+    r"|\bos\.(system|popen|exec\w*|spawn\w*|posix_spawnp?)\s*\("
+    r"|\bpty\.spawn\s*\("
+    r"|\basyncio\.create_subprocess_(exec|shell)\s*\("
+)
+
 OTHER = "(other)"
 # Labels for a failure whose output names no exception, by result status.
 _STATUS_LABELS = {"timeout": "(timeout)", "interrupted": "(interrupted)"}
@@ -158,6 +206,7 @@ NO_EXCEPTION = "(none)"
 _EXCEPTION = re.compile(r"^(\w+(?:\.\w+)*(?:Error|Exception|Exit|Interrupt))\b", re.M)
 _MISSING_MODULE = re.compile(r"No module named '([\w.]+)'")
 _DAY = 86400.0
+_WIDTH = 120  # the text table's target width
 # A result can land after the window ends; look this far past it for one.
 _RESULT_GRACE = _DAY
 
@@ -202,6 +251,17 @@ class Cell:
     failed: bool
     exception: str | None  # a shown label, already filtered
     module: str | None  # raw; shown only with --show-modules
+    at: float = 0.0  # call time; orders cells within a session, never shown
+
+    @property
+    def preventable(self) -> bool:
+        """A failure a helper could prevent: any failure not in ``AGENT_CODE_ERRORS``."""
+        return self.failed and self.exception not in AGENT_CODE_ERRORS
+
+    @property
+    def bypasses(self) -> bool:
+        """The code calls a process or shell directly, outside the terminal tool."""
+        return BYPASS.search(self.code) is not None
 
 
 def resolve_home(arg: str | None, environ: Mapping[str, str]) -> Path:
@@ -260,7 +320,7 @@ def read_cells(
     seen: set[str] = set()  # a call id is counted once, even if a transcript repeats it
     unpaired = 0
     for sid in sessions:
-        pending: dict[str, tuple[list[str], str]] = {}
+        pending: dict[str, tuple[list[str], str, float]] = {}
         results: dict[str, tuple[str, str]] = {}
         rows = con.execute(_CELL_QUERY, (sid, since, until + _RESULT_GRACE))
         for role, call_id, raw, ts, status, tail in rows:
@@ -274,8 +334,8 @@ def read_cells(
             for ids, code in _calls(raw):
                 if seen.isdisjoint(ids):
                     seen.update(ids)
-                    pending[ids[0]] = (ids, code)
-        for ids, code in pending.values():
+                    pending[ids[0]] = (ids, code, ts)
+        for ids, code, ts in pending.values():
             result = next((results[i] for i in ids if i in results), None)
             if result is None:
                 unpaired += 1
@@ -283,8 +343,31 @@ def read_cells(
             status, tail = result
             failed = status != "success"
             exception, module = failure_cause(status, tail) if failed else (None, None)
-            cells.append(Cell((db, sid), code, failed, exception, module))
+            cells.append(Cell((db, sid), code, failed, exception, module, ts))
     return cells, unpaired
+
+
+def recovery(cells: Sequence[Cell]) -> list[int | None]:
+    """Each cell's retries, in input order: ``None`` for a success or an unrecovered failure.
+
+    Cells are grouped by session and ordered by call time (input order breaks ties). A
+    failed cell's retries is the number of cells after it in its session, up to and
+    including the next successful one. Pass every cell of the window at once.
+    """
+    by_session: dict[tuple[int, str], list[int]] = {}
+    for index, cell in enumerate(cells):
+        by_session.setdefault(cell.session, []).append(index)
+    out: list[int | None] = [None] * len(cells)
+    for indices in by_session.values():
+        order = sorted(indices, key=lambda i: (cells[i].at, i))
+        next_success: int | None = None  # position in ``order`` of the next success
+        for pos in range(len(order) - 1, -1, -1):
+            cell = cells[order[pos]]
+            if not cell.failed:
+                next_success = pos
+            elif next_success is not None:
+                out[order[pos]] = next_success - pos
+    return out
 
 
 @dataclass
@@ -293,14 +376,42 @@ class _Tally:
     failures: int = 0
     sessions: set[tuple[int, str]] = field(default_factory=set)
     exceptions: Counter[str] = field(default_factory=Counter)
+    preventable: int = 0
+    preventable_sessions: set[tuple[int, str]] = field(default_factory=set)
+    bypass: int = 0
+    bypass_sessions: set[tuple[int, str]] = field(default_factory=set)
+    bypass_failures: int = 0
+    recovered: int = 0  # recovered preventable failures
+    retries: int = 0  # their retries, summed
+    unrecovered: int = 0  # failures, preventable or not, with no later success
 
-    def add(self, cell: Cell) -> None:
+    def add(self, cell: Cell, retries: int | None = None) -> None:
         self.cells += 1
         self.sessions.add(cell.session)
+        if cell.bypasses:
+            self.bypass += 1
+            self.bypass_sessions.add(cell.session)
+            self.bypass_failures += cell.failed
         if cell.failed:
             self.failures += 1
             if cell.exception:
                 self.exceptions[cell.exception] += 1
+            if retries is None:
+                self.unrecovered += 1
+            if cell.preventable:
+                self.preventable += 1
+                self.preventable_sessions.add(cell.session)
+                if retries is not None:
+                    self.recovered += 1
+                    self.retries += retries
+
+    @property
+    def score(self) -> int:
+        return self.preventable * len(self.preventable_sessions)
+
+    @property
+    def mean_retries(self) -> float | None:
+        return round(self.retries / self.recovered, 2) if self.recovered else None
 
 
 @dataclass
@@ -321,8 +432,8 @@ class Report:
     unpaired: int = 0
     skipped_databases: int = 0
 
-    def add(self, cell: Cell) -> None:
-        self.total.add(cell)
+    def add(self, cell: Cell, retries: int | None = None) -> None:
+        self.total.add(cell, retries)
         if cell.failed and cell.exception:
             self.exception_sessions.setdefault(cell.exception, set()).add(cell.session)
         if cell.failed and cell.module:
@@ -332,9 +443,9 @@ class Report:
         for family in FAMILIES:
             if family.pattern.search(cell.code):
                 hit = True
-                self.families[family.name].add(cell)
+                self.families[family.name].add(cell, retries)
         if not hit:
-            self.unclassified.add(cell)
+            self.unclassified.add(cell, retries)
 
     def family_rows(self) -> list[dict[str, Any]]:
         weeks = self.days / 7
@@ -350,11 +461,24 @@ class Report:
                     "failure_rate": round(t.failures / t.cells, 4) if t.cells else 0.0,
                     "sessions": len(t.sessions),
                     "failures_per_week": round(t.failures / weeks, 2),
-                    "score": t.failures * len(t.sessions),
+                    "preventable_failures": t.preventable,
+                    "preventable_sessions": len(t.preventable_sessions),
+                    "score": t.score,
+                    "bypass_cells": t.bypass,
+                    "mean_retries": t.mean_retries,
+                    "unrecovered_failures": t.unrecovered,
                     "top_exceptions": [[k, v] for k, v in _ranked(t.exceptions)[:3]],
                 }
             )
-        rows.sort(key=lambda r: (-r["score"], -r["failures"], -r["cells"], r["family"]))
+        rows.sort(
+            key=lambda r: (
+                -r["score"],
+                -r["preventable_failures"],
+                -r["failures"],
+                -r["cells"],
+                r["family"],
+            )
+        )
         return rows
 
     def exception_rows(self) -> list[dict[str, Any]]:
@@ -371,6 +495,7 @@ def _ranked(counter: Counter[str]) -> list[tuple[str, int]]:
 def survey(databases: Sequence[Path], start: float, end: float, days: int) -> Report:
     """Read every database and add up its cells."""
     report = Report(start, end, days)
+    window: list[Cell] = []
     for db, path in enumerate(databases):
         try:
             con = connect_read_only(path)
@@ -383,8 +508,9 @@ def survey(databases: Sequence[Path], start: float, end: float, days: int) -> Re
             report.skipped_databases += 1
             continue
         report.unpaired += unpaired
-        for cell in cells:
-            report.add(cell)
+        window.extend(cells)
+    for cell, retries in zip(window, recovery(window), strict=True):
+        report.add(cell, retries)
     return report
 
 
@@ -407,6 +533,8 @@ def to_json(report: Report, show_modules: bool) -> dict[str, Any]:
         "failures": t.failures,
         "failure_rate": round(_rate(t.failures, t.cells), 4),
         "sessions": len(t.sessions),
+        "preventable_failures": t.preventable,
+        "preventable_sessions": len(t.preventable_sessions),
         "unpaired_calls": report.unpaired,
         "skipped_databases": report.skipped_databases,
         "unclassified": {
@@ -415,6 +543,12 @@ def to_json(report: Report, show_modules: bool) -> dict[str, Any]:
         },
         "families": report.family_rows(),
         "exceptions": report.exception_rows(),
+        "agent_code_errors": sorted(AGENT_CODE_ERRORS),
+        "guard_bypass": {
+            "cells": t.bypass,
+            "sessions": len(t.bypass_sessions),
+            "failures": t.bypass_failures,
+        },
         "missing_module_failures": report.missing_module_failures,
     }
     if show_modules:
@@ -429,22 +563,39 @@ def render_text(report: Report, show_modules: bool) -> str:
         f"window {_stamp(report.start)} .. {_stamp(report.end)} ({report.days} days)  "
         f"cells {t.cells}  failures {t.failures} ({100 * _rate(t.failures, t.cells):.1f}%)  "
         f"sessions {len(t.sessions)}",
+        f"preventable failures {t.preventable} in {len(t.preventable_sessions)} sessions; "
+        f"errors from the cell's own code {t.failures - t.preventable}",
+        f"guard bypass: cells {t.bypass}, sessions {len(t.bypass_sessions)}, "
+        f"failed {t.bypass_failures} (direct process calls skip Hermes approvals and hooks)",
         f"unclassified cells {report.unclassified.cells}, failures "
         f"{report.unclassified.failures}; calls without a readable result {report.unpaired}"
         + (
             f"; unreadable databases {report.skipped_databases}" if report.skipped_databases else ""
         ),
         "",
-        f"{'family':22} {'covered':7} {'cells':>6} {'fail':>5} {'rate':>6} {'sess':>5} "
-        f"{'fail/wk':>7} {'score':>7}  top exceptions",
+        "prev: preventable failures; psess: sessions with one; score: prev x psess; "
+        "bypass: cells that call a process directly;",
+        "retry: mean cells to the next success after a preventable failure; "
+        "unrec: failures never followed by a success",
+        "",
+        f"{'family':20} {'cov':3} {'cells':>6} {'fail':>5} {'rate':>6} {'prev':>5} "
+        f"{'psess':>5} {'score':>7} {'bypass':>6} {'retry':>5} {'unrec':>5}  top exceptions",
     ]
     for r in report.family_rows():
-        top = ", ".join(f"{k} {v}" for k, v in r["top_exceptions"])
-        lines.append(
-            f"{r['family']:22} {'yes' if r['covered'] else 'no':7} {r['cells']:6d} "
-            f"{r['failures']:5d} {100 * r['failure_rate']:5.1f}% {r['sessions']:5d} "
-            f"{r['failures_per_week']:7.1f} {r['score']:7d}  {top}"
+        retry = "-" if r["mean_retries"] is None else f"{r['mean_retries']:.1f}"
+        line = (
+            f"{r['family']:20} {'yes' if r['covered'] else 'no':3} {r['cells']:6d} "
+            f"{r['failures']:5d} {100 * r['failure_rate']:5.1f}% "
+            f"{r['preventable_failures']:5d} {r['preventable_sessions']:5d} {r['score']:7d} "
+            f"{r['bypass_cells']:6d} {retry:>5} {r['unrecovered_failures']:5d} "
         )
+        # As many top exceptions as fit in _WIDTH columns; the JSON has all three.
+        for n, (k, v) in enumerate(r["top_exceptions"]):
+            shown = f"{',' if n else ''} {k} {v}"
+            if n and len(line) + len(shown) > _WIDTH:
+                break
+            line += shown
+        lines.append(line.rstrip())
     lines += ["", "failures by exception class (failures, sessions):"]
     rows = report.exception_rows()
     lines += [f"  {r['name']:28} {r['failures']:5d} {r['sessions']:5d}" for r in rows]

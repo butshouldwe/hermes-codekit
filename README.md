@@ -105,9 +105,30 @@ failures were ones a typed helper removes: wrong result keys, a missing
 own Hermes sessions. It reads `state.db` and `profiles/*/state.db` under the
 Hermes home (`--home`, else `HERMES_HOME`, else `~/.hermes`), pairs each cell
 with its result, and sorts cells into families such as YAML parsing, git or
-HTTP. A family's score is its failures times the distinct sessions that ran
-it. The table marks the families codekit covers, so a high score on an
+HTTP. The table marks the families codekit covers, so a high score on an
 uncovered family points at a helper worth writing.
+
+- **Score.** A family's score is its preventable failures times the distinct
+  sessions that had a preventable failure in that family. A failure is
+  preventable unless its exception is `NameError`, `UnboundLocalError`,
+  `AssertionError`, `SyntaxError`, `IndentationError` or `TabError`. Those come
+  from the cell's own code, so no helper can prevent them. Failures shown as
+  `(other)`, `(none)`, `(timeout)` or `(interrupted)` count as preventable. The
+  table still shows every failure and the failure rate.
+- **Guard bypass.** A cell bypasses Hermes's guards when it calls a process or
+  shell directly: `subprocess.run(...)`, `os.system(...)`, `os.popen(...)`,
+  `os.exec*(...)`, `os.spawn*(...)`, `pty.spawn(...)` or
+  `asyncio.create_subprocess_*(...)`. Such a cell skips Hermes approvals and
+  `pre_tool_call` hooks even when it succeeds. `codekit.run` sends the same
+  command through the guarded `terminal` tool. A call is required, so
+  `import subprocess` alone does not count. The survey shows bypassing cells
+  per family, and in total with their sessions and failures.
+- **Cost of a failure.** Within one session, cells are ordered by call time. A
+  failed cell's retries is the number of cells after it, up to and including
+  the next successful cell, so a fix on the very next cell is 1. A failure with
+  no later success in the session is unrecovered. Only cells inside the window
+  count. Per family, the `retry` column is the mean retries over recovered
+  preventable failures, and `unrec` counts unrecovered failures of any kind.
 
 ```bash
 python -m codekit.survey                  # the last 30 days
@@ -118,7 +139,8 @@ Privacy contract:
 
 - Every database is opened read-only. The survey writes nothing except the
   file you name with `--json`.
-- The output is counts only. It never contains cell code, cell output, file
+- The output is counts only, including the ranking, bypass and retry figures.
+  It never contains cell code, cell output, file
   paths, session ids, profile names, user names or host names. All profiles
   are added together.
 - Exception names are shown only for Python built-in exceptions, codekit's own
@@ -145,7 +167,7 @@ To share your counts, read the output, then paste it into the
 
 ## Status
 
-Pre-release (0.2.0). Every change to the shipped code raises the version, and
+Pre-release (0.3.0). Every change to the shipped code raises the version, and
 CI refuses one that does not, so `pip install --upgrade` at a newer revision
 always replaces the installed copy. A Hermes-side registration seam, which would make `codekit`
 importable in every cell, is a separate proposal.

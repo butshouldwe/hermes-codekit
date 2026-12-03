@@ -175,9 +175,10 @@ def test_two_profiles_add_up(
     assert data["failure_rate"] == 0.5
     row = family(data, "json parse")
     assert (row["cells"], row["failures"], row["sessions"], row["score"]) == (4, 2, 2, 4)
+    assert (row["preventable_failures"], row["preventable_sessions"]) == (2, 2)
     assert row["top_exceptions"] == [["JSONDecodeError", 2]]
     assert data["schema_version"] == survey.SCHEMA_VERSION
-    assert data["codekit_version"] == "0.2.0"
+    assert data["codekit_version"] == "0.3.0"
     assert "cells 4  failures 2 (50.0%)  sessions 2" in text.splitlines()[0]
     assert text.rstrip().endswith(survey.ISSUE_URL)
 
@@ -191,7 +192,7 @@ def test_output_holds_no_private_strings(
     sid = db.session(SESSION_ID)
     leaky = (
         f"import {PRIVATE_MODULE}\nkey = {SECRET!r}\nopen({PRIVATE_PATH!r}).read()\n"
-        f"print({HOSTNAME!r})\n"
+        f"print({HOSTNAME!r})\nsubprocess.run([{PRIVATE_PATH!r}, {SECRET!r}])\n"
     )
     output = f"{SECRET}\n{PRIVATE_PATH}\n{HOSTNAME}\n"
     db.cell(
@@ -206,10 +207,22 @@ def test_output_holds_no_private_strings(
     )
     db.cell(sid, leaky, "error", output=output, error=f"{CUSTOM_EXCEPTION}: {SECRET}")
     db.cell(sid, leaky, "success", output=output)
+    db.cell(sid, leaky, "error", output=output, error=f"NameError: {SECRET}")
     db.close()
     code, text, data = run(capsys, home)
     assert code == 0 and data is not None
-    assert data["cells"] == 3 and data["failures"] == 2
+    assert data["cells"] == 4 and data["failures"] == 3
+    # The new figures are present and are counts, not names.
+    assert data["guard_bypass"] == {"cells": 4, "sessions": 1, "failures": 3}
+    assert data["agent_code_errors"] == sorted(survey.AGENT_CODE_ERRORS)
+    row = family(data, "file read")
+    assert (row["preventable_failures"], row["bypass_cells"]) == (2, 4)
+    assert (row["mean_retries"], row["unrecovered_failures"]) == (1.5, 1)
+    for row in data["families"]:
+        for key, value in row.items():
+            if key not in {"family", "top_exceptions"}:
+                assert value is None or isinstance(value, int | float), (key, value)
+    assert all(isinstance(v, int) for v in data["guard_bypass"].values())
     dumped = json.dumps(data)
     forbidden = [SECRET, PRIVATE_PATH, PRIVATE_MODULE, HOSTNAME, SESSION_ID, PROFILE]
     forbidden += [CUSTOM_EXCEPTION, "alice", str(home), home.name]
@@ -377,7 +390,9 @@ def test_sessions_are_distinct(
     assert data is not None
     # run() passes --until too; argparse keeps the last. The cells sit on 2026-11-02.
     row = family(data, "csv")
-    assert (row["cells"], row["failures"], row["sessions"], row["score"]) == (4, 3, 2, 6)
+    # Only s1 had a preventable failure: 3 failures x 1 session.
+    assert (row["cells"], row["failures"], row["sessions"], row["score"]) == (4, 3, 2, 3)
+    assert row["preventable_sessions"] == 1
     assert row["failures_per_week"] == 3.0
     assert data["sessions"] == 2
 
@@ -450,9 +465,9 @@ def test_covered_flag_in_output(
     assert family(data, "json parse")["covered"] is True
     assert family(data, "sqlite")["covered"] is False
     flags = {
-        line[:22].strip(): line[23:30].strip()
+        line[:20].strip(): line[21:24].strip()
         for line in text.splitlines()
-        if line[:22].strip() in {"json parse", "sqlite"}
+        if line[:20].strip() in {"json parse", "sqlite"}
     }
     assert flags == {"json parse": "yes", "sqlite": "no"}
 
@@ -561,3 +576,230 @@ def test_runs_as_a_module(home: Path, make_db: Callable[[str | None], Db]) -> No
         check=True,
     )
     assert "cells 1  failures 1" in done.stdout
+
+
+def test_agent_code_errors() -> None:
+    assert {
+        "NameError",
+        "UnboundLocalError",
+        "AssertionError",
+        "SyntaxError",
+        "IndentationError",
+        "TabError",
+    } == survey.AGENT_CODE_ERRORS
+    # Each is a built-in, so the label survives the privacy filter.
+    assert all(survey.exception_label(n) == n for n in survey.AGENT_CODE_ERRORS)
+
+
+def test_preventable_classification(
+    capsys: pytest.CaptureFixture[str], home: Path, make_db: Callable[[str | None], Db]
+) -> None:
+    db = make_db(None)
+    sid = db.session("s1")
+    for name in sorted(survey.AGENT_CODE_ERRORS):
+        db.cell(sid, "import sqlite3", "error", error=f"{name}: from the cell itself")
+    db.cell(sid, "import sqlite3", "error", error=f"{CUSTOM_EXCEPTION}: x")  # (other)
+    db.cell(sid, "import sqlite3", "error", error="no class named here")  # (none)
+    db.cell(sid, "import sqlite3", "timeout")  # (timeout)
+    db.cell(sid, "import sqlite3", "interrupted")  # (interrupted)
+    db.cell(sid, "import sqlite3", "error", error="KeyError: 'k'")
+    db.cell(sid, "import sqlite3", "success")
+    db.close()
+    _, text, data = run(capsys, home)
+    assert data is not None
+    row = family(data, "sqlite")
+    assert (row["failures"], row["preventable_failures"], row["score"]) == (11, 5, 5)
+    assert data["preventable_failures"] == 5
+    assert "preventable failures 5 in 1 sessions; errors from the cell's own code 6" in text
+    labels = {r["name"] for r in data["exceptions"]}
+    assert {"(other)", "(none)", "(timeout)", "(interrupted)", "KeyError"} <= labels
+
+
+def test_score_counts_only_preventable_failures(
+    capsys: pytest.CaptureFixture[str], home: Path, make_db: Callable[[str | None], Db]
+) -> None:
+    db = make_db(None)
+    for n in range(4):  # csv: 4 failures in 4 sessions, all the agent's own NameError
+        db.cell(db.session(f"a{n}"), "csv.reader([])", "error", error="NameError: rows")
+    for n in range(2):  # toml: 2 preventable failures in 2 sessions
+        db.cell(db.session(f"b{n}"), "tomllib.loads(t)", "error", error="TOMLDecodeError: x")
+    # base64: 3 preventable failures in one session; a NameError in another session
+    # adds a failure but not a preventable session.
+    one = db.session("c0")
+    for _ in range(3):
+        db.cell(one, "base64.b64decode(s)", "error", error="ValueError: x")
+    db.cell(db.session("c1"), "base64.b64decode(s)", "error", error="NameError: s")
+    db.close()
+    _, _, data = run(capsys, home)
+    assert data is not None
+    csv_row, toml_row, b64 = (family(data, n) for n in ("csv", "toml", "base64/hash"))
+    assert (csv_row["failures"], csv_row["sessions"], csv_row["score"]) == (4, 4, 0)
+    assert (toml_row["preventable_failures"], toml_row["score"]) == (2, 4)
+    assert (b64["failures"], b64["sessions"], b64["preventable_sessions"]) == (4, 2, 1)
+    assert b64["score"] == 3
+    ranked = [r["family"] for r in data["families"]]
+    assert ranked[:2] == ["toml", "base64/hash"]
+    assert ranked.index("csv") > ranked.index("base64/hash")
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "subprocess.run(['ls'])",
+        "import subprocess\nout = subprocess.check_output('ls', shell=True)",
+        "p = subprocess.Popen (cmd)",
+        "os.system('make')",
+        "os.popen('ls').read()",
+        "os.execvp('git', args)",
+        "os.spawnl(os.P_WAIT, '/bin/true')",
+        "pty.spawn(['bash'])",
+        "await asyncio.create_subprocess_exec('ls')",
+        "await asyncio.create_subprocess_shell('ls')",
+    ],
+)
+def test_bypass_needs_a_direct_process_call(code: str) -> None:
+    assert survey.BYPASS.search(code)
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "import subprocess",  # an import alone runs nothing
+        "import subprocess\nnote = 'subprocess'",
+        "from subprocess import run",
+        "except subprocess.CalledProcessError:\n    pass",
+        "flags = subprocess.PIPE",
+        "runner = os.system",  # a reference, not a call
+        "spawn = os.posix_spawn",
+        "terminal('ls')",
+        "run(['git', 'status'])",
+        "os.path.exists(p)",
+        "my_os.system_name()",
+        "sys.exit(1)",
+    ],
+)
+def test_bypass_negatives(code: str) -> None:
+    assert not survey.BYPASS.search(code)
+
+
+def test_guard_bypass_counts(
+    capsys: pytest.CaptureFixture[str], home: Path, make_db: Callable[[str | None], Db]
+) -> None:
+    db = make_db(None)
+    one = db.session("s1")
+    db.cell(one, "import subprocess\nsubprocess.run(['ls'])")
+    db.cell(one, "import subprocess\nsubprocess.run(['ls'])", "error", error="OSError: x")
+    db.cell(one, "import subprocess")  # import only: not a bypass
+    two = db.session("s2")
+    db.cell(two, "os.system('true')")
+    db.cell(two, "terminal('ls')")
+    db.close()
+    _, text, data = run(capsys, home)
+    assert data is not None
+    assert data["guard_bypass"] == {"cells": 3, "sessions": 2, "failures": 1}
+    assert family(data, "subprocess direct")["bypass_cells"] == 2
+    assert family(data, "shell via terminal()")["bypass_cells"] == 0
+    assert data["unclassified"]["cells"] == 2  # the import-only cell and os.system
+    assert "guard bypass: cells 3, sessions 2, failed 1" in text
+
+
+def _cell(session: tuple[int, str], at: float, failed: bool) -> survey.Cell:
+    return survey.Cell(session, "x = 1", failed, "KeyError" if failed else None, None, at)
+
+
+def test_recovery_orders_by_time_within_each_session() -> None:
+    a, b, c = (0, "s1"), (1, "s1"), (0, "s2")  # b: same id, another profile
+    cells = [
+        _cell(a, 30, False),  # listed first, called last
+        _cell(b, 11, True),
+        _cell(a, 10, True),
+        _cell(c, 12, True),
+        _cell(a, 20, True),
+        _cell(c, 13, False),
+        _cell(c, 14, True),
+    ]
+    assert survey.recovery(cells) == [None, None, 2, 1, 1, None, None]
+
+
+def test_recovery_breaks_ties_by_order() -> None:
+    s = (0, "s")
+    cells = [_cell(s, 5, True), _cell(s, 5, True), _cell(s, 5, False)]
+    assert survey.recovery(cells) == [2, 1, None]
+
+
+def test_cost_of_failure_across_sessions_and_profiles(
+    capsys: pytest.CaptureFixture[str], home: Path, make_db: Callable[[str | None], Db]
+) -> None:
+    t = START + 2 * DAY
+    code = "import sqlite3"
+    main = make_db(None)
+    s1 = main.session("s1")
+    s2 = main.session("s2")
+    main.cell(s1, code, "success", ts=t + 30)  # stored first, called last
+    main.cell(s1, code, "error", ts=t + 10, error="KeyError: a")  # retries 2
+    main.cell(s2, code, "error", ts=t + 14, error="NameError: n")  # retries 2, not preventable
+    main.cell(s2, code, "error", ts=t + 15, error="KeyError: b")  # retries 1
+    main.cell(s1, code, "error", ts=t + 20, error="KeyError: c")  # retries 1
+    main.cell(s2, code, "success", ts=t + 16)
+    main.cell(s2, code, "error", ts=t + 17, error="NameError: m")  # unrecovered
+    main.close()
+    work = make_db("work")
+    same = work.session("s1")  # the same session id in another profile
+    work.cell(same, code, "error", ts=t + 11, error="KeyError: d")  # unrecovered
+    work.close()
+    _, text, data = run(capsys, home)
+    assert data is not None
+    row = family(data, "sqlite")
+    assert (row["failures"], row["preventable_failures"]) == (6, 4)
+    assert row["mean_retries"] == round(4 / 3, 2)
+    assert row["unrecovered_failures"] == 2
+    line = next(line for line in text.splitlines() if line.startswith("sqlite "))
+    assert line.split()[9:11] == ["1.3", "2"]
+
+
+def test_cost_of_failure_uses_only_the_window(
+    capsys: pytest.CaptureFixture[str], home: Path, make_db: Callable[[str | None], Db]
+) -> None:
+    db = make_db(None)
+    sid = db.session("s1", started=START - 10 * DAY)
+    code = "import sqlite3"
+    db.cell(sid, code, "error", ts=START - 2, error="KeyError: a")  # before: not counted
+    db.cell(sid, code, "success", ts=START - 1)  # before: recovers nothing
+    db.cell(sid, code, "error", ts=START, error="KeyError: b")  # retries 2
+    db.cell(sid, code, "error", ts=START + 1, error="KeyError: c")  # retries 1
+    db.cell(sid, code, "success", ts=START + 2)
+    db.cell(sid, code, "error", ts=END - 1, error="KeyError: d")  # unrecovered in the window
+    db.cell(sid, code, "success", ts=END)  # after the window: does not recover it
+    db.close()
+    _, _, data = run(capsys, home)
+    assert data is not None
+    row = family(data, "sqlite")
+    assert (row["failures"], row["mean_retries"], row["unrecovered_failures"]) == (3, 1.5, 1)
+
+
+def test_no_recovered_failure_shows_a_dash(
+    capsys: pytest.CaptureFixture[str], home: Path, make_db: Callable[[str | None], Db]
+) -> None:
+    db = make_db(None)
+    db.cell(db.session("s1"), "import sqlite3", "error", error="KeyError: a")
+    db.close()
+    _, text, data = run(capsys, home)
+    assert data is not None
+    row = family(data, "sqlite")
+    assert (row["mean_retries"], row["unrecovered_failures"]) == (None, 1)
+    line = next(line for line in text.splitlines() if line.startswith("sqlite "))
+    assert line.split()[9:11] == ["-", "1"]
+    assert family(data, "csv")["mean_retries"] is None
+
+
+def test_table_fits_in_120_columns(
+    capsys: pytest.CaptureFixture[str], home: Path, make_db: Callable[[str | None], Db]
+) -> None:
+    db = make_db(None)
+    sid = db.session("s1")
+    for error in ("ModuleNotFoundError: x", "UnicodeDecodeError: x", "KeyError: x"):
+        for n in range(1000):
+            db.cell(sid, "import yaml", "error", ts=START + DAY + n, error=error)
+    db.close()
+    _, text, _ = run(capsys, home)
+    assert max(len(line) for line in text.splitlines() if "github.com" not in line) <= 120
