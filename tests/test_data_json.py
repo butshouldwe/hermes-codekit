@@ -7,6 +7,7 @@ second document after the first (23).
 
 import json
 import random
+import sys
 
 import pytest
 
@@ -106,3 +107,56 @@ def test_run_result_json_and_stream() -> None:
     assert run("""printf '{"a": 1}\\n{"a": 2}\\n'""").json_stream() == [{"a": 1}, {"a": 2}]
     with pytest.raises(JsonError, match="input is empty"):
         run("true").json()
+
+
+@pytest.mark.parametrize("ws", ["\u00a0", "\u2028", "\u3000", "\f", "\v"])
+def test_only_json_whitespace_is_skipped(ws: str) -> None:
+    for text in (ws + "null", "null" + ws, "1" + ws + "2"):
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(text, strict=False)
+        with pytest.raises(JsonError):
+            loads_json(text)
+        with pytest.raises(JsonError):
+            loads_json_stream(text)
+
+
+def test_bom_keeps_positions_in_the_callers_text() -> None:
+    text = '\ufeff{"a":}'
+    for parse in (loads_json, loads_json_stream):
+        with pytest.raises(JsonError) as info:
+            parse(text)
+        assert (info.value.pos, info.value.lineno, info.value.colno) == (6, 1, 7)
+        assert info.value.doc == text
+
+
+def test_every_failure_is_a_json_error() -> None:
+    limit = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4300)
+    try:
+        cases: list[str | bytes] = [b"[1, \xff]", "1" * 5000, "[" * 200_000 + "]" * 200_000]
+        for text in cases:
+            for parse in (loads_json, loads_json_stream):
+                with pytest.raises(JsonError):
+                    parse(text)
+    finally:
+        sys.set_int_max_str_digits(limit)
+    with pytest.raises(JsonError, match="not UTF-8 at byte 4") as info:
+        loads_json(b"[1, \xff]")
+    assert info.value.pos == 4
+
+
+@pytest.mark.parametrize(("text", "index"), [("1e+", 0), ("{}\n1e+", 1), ("{}\n1.", 1), ("01", 0)])
+def test_a_malformed_number_is_its_own_document(text: str, index: int) -> None:
+    with pytest.raises(JsonError, match="malformed number") as info:
+        loads_json_stream(text)
+    assert info.value.document == index
+    if index == 0:
+        with pytest.raises(JsonError, match="malformed number"):
+            loads_json(text)
+
+
+def test_trailing_text_is_not_called_a_document() -> None:
+    with pytest.raises(JsonError) as info:
+        loads_json("{} warning")
+    assert "trailing text after the JSON document at line 1" in str(info.value)
+    assert "loads_json_stream" not in str(info.value)

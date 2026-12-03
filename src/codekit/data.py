@@ -24,7 +24,9 @@ from typing import Any
 from codekit.errors import JsonError, YamlSubsetError
 
 _DECODER = json.JSONDecoder(strict=False)
-_JSON_WS = re.compile(r"[ \t\n\r]*")
+_JSON_WS = re.compile(r"[ \t\n\r]*")  # JSON's whitespace; json.loads rejects any other
+_NUMBER_START = frozenset("-0123456789")
+_NUMBER_TAIL = frozenset("0123456789.eE+-")
 
 
 def _skip_ws(text: str, pos: int = 0) -> int:
@@ -32,53 +34,77 @@ def _skip_ws(text: str, pos: int = 0) -> int:
     return match.end() if match else pos
 
 
-def _text(text: str | bytes) -> str:
-    if isinstance(text, bytes):
-        text = text.decode("utf-8")
-    return text[1:] if text.startswith("\ufeff") else text
-
-
 def _excerpt(text: str, pos: int) -> str:
     return repr(text[max(0, pos - 20) : pos + 20])
 
 
-def _json_error(text: str, err: json.JSONDecodeError, document: int | None = None) -> JsonError:
-    """Name the cause an agent can act on; ``err.pos`` indexes ``text``."""
+def _line(text: str, pos: int) -> int:
+    return text.count("\n", 0, pos) + 1
+
+
+def _decode_input(text: str | bytes) -> tuple[str, int]:
+    """Return the caller's text and where JSON starts (after a UTF-8 BOM), or raise."""
+    if isinstance(text, bytes):
+        raw = text
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as err:
+            shown = raw.decode("utf-8", "replace")
+            pos = len(raw[: err.start].decode("utf-8"))
+            raise JsonError(f"input is not UTF-8 at byte {err.start}", shown, pos) from None
+    return text, (1 if text.startswith("\ufeff") else 0)
+
+
+def _decode_one(text: str, pos: int, start: int, document: int | None) -> tuple[Any, int]:
+    """Decode the document at ``pos``; every failure becomes a ``JsonError``."""
     where = f"document {document}: " if document is not None else ""
-    start = _skip_ws(text)
-    if not text.strip():
-        reason = "input is empty or only whitespace; did the command fail or print nothing?"
-        return JsonError(f"{where}{reason}", text, err.pos, document)
-    if err.msg == "Expecting value" and err.pos == start:
-        reason = (
-            f"input does not start with JSON: {_excerpt(text, start)}; if stderr is mixed "
-            "into run() output, use run(..., exact=True) and parse .output"
-        )
-        return JsonError(f"{where}{reason}", text, err.pos, document)
-    reason = f"{err.msg} near {_excerpt(text, err.pos)}"
-    return JsonError(f"{where}{reason}", text, err.pos, document)
+    try:
+        value, end = _DECODER.raw_decode(text, pos)
+    except json.JSONDecodeError as err:
+        if _skip_ws(text, start) == len(text):
+            reason = "input is empty or only whitespace; did the command fail or print nothing?"
+        elif err.msg == "Expecting value" and err.pos == _skip_ws(text, start):
+            reason = (
+                f"input does not start with JSON: {_excerpt(text, err.pos)}; if stderr is "
+                "mixed into run() output, use run(..., exact=True) and parse .output"
+            )
+        else:
+            reason = f"{err.msg} near {_excerpt(text, err.pos)}"
+        raise JsonError(f"{where}{reason}", text, err.pos, document) from None
+    except RecursionError:
+        reason = "nesting is too deep for the Python stack"
+        raise JsonError(f"{where}{reason}", text, pos, document) from None
+    except ValueError as err:  # e.g. an integer longer than sys.get_int_max_str_digits()
+        raise JsonError(f"{where}{err}", text, pos, document) from None
+    if end < len(text) and text[pos] in _NUMBER_START and text[end] in _NUMBER_TAIL:
+        reason = f"malformed number near {_excerpt(text, pos)}"  # "1e+", "1.", "01"
+        raise JsonError(f"{where}{reason}", text, end, document)
+    return value, end
 
 
 def loads_json(text: str | bytes) -> Any:
     """Parse exactly one JSON document, accepting a UTF-8 BOM and raw control characters.
 
-    Raises ``JsonError`` (a ``json.JSONDecodeError``) that names the cause: empty input,
-    text before the JSON, or a second document, which ``loads_json_stream`` reads.
+    Every failure raises ``JsonError`` (a ``json.JSONDecodeError``) naming the cause: empty
+    input, text before the JSON, trailing text, or a second document, which
+    ``loads_json_stream`` reads. Positions index the text as passed, BOM included.
     """
-    text = _text(text)
+    text, start = _decode_input(text)
+    value, end = _decode_one(text, _skip_ws(text, start), start, None)
+    rest = _skip_ws(text, end)
+    if rest == len(text):
+        return value
+    line = _line(text, rest)
     try:
-        value, end = _DECODER.raw_decode(text, _skip_ws(text))
-    except json.JSONDecodeError as err:
-        raise _json_error(text, err) from None
-    end = _skip_ws(text, end)
-    if end != len(text):
-        line = text.count("\n", 0, end) + 1
+        _decode_one(text, rest, start, None)
+    except JsonError:
+        reason = f"trailing text after the JSON document at line {line} near {_excerpt(text, rest)}"
+    else:
         reason = (
-            f"a second JSON document starts at line {line} near {_excerpt(text, end)}; "
+            f"a second JSON document starts at line {line} near {_excerpt(text, rest)}; "
             "for JSON Lines or several documents use loads_json_stream"
         )
-        raise JsonError(reason, text, end)
-    return value
+    raise JsonError(reason, text, rest)
 
 
 def loads_json_stream(text: str | bytes) -> list[Any]:
@@ -87,14 +113,11 @@ def loads_json_stream(text: str | bytes) -> list[Any]:
     Empty input returns ``[]``. Documents must be separated by whitespace; ``{}{}`` raises.
     A bad document raises ``JsonError`` with ``document`` set to its 0-based index.
     """
-    text = _text(text)
+    text, start = _decode_input(text)
     values: list[Any] = []
-    pos = _skip_ws(text)
+    pos = _skip_ws(text, start)
     while pos < len(text):
-        try:
-            value, end = _DECODER.raw_decode(text, pos)
-        except json.JSONDecodeError as err:
-            raise _json_error(text, err, len(values)) from None
+        value, end = _decode_one(text, pos, start, len(values))
         values.append(value)
         pos = _skip_ws(text, end)
         if pos == end and pos < len(text):
