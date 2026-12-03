@@ -1,7 +1,8 @@
 name: ci
 
 # Required status checks:
-#   ci / verify    lint, format, types, unit tests, benchmark smoke, stranger test
+#   ci / verify    lint, format, types, unit tests, benchmark smoke, stranger test,
+#                  and on pull requests the version check
 #   ci / contract  tests against the real Hermes RPC stub and server
 # Report only (not required):
 #   ci / codspeed  CodSpeed measurement of the declared hot paths
@@ -33,6 +34,13 @@ jobs:
 
       - name: Sync (locked)
         run: uv sync --locked
+
+      - name: Version check (a change to src/ raises __version__)
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          git fetch --quiet --depth=1 origin "$GITHUB_BASE_REF"
+          python3 ci/check_version.py FETCH_HEAD
 
       - name: Lint and format
         run: uv run ruff check . && uv run ruff format --check .
