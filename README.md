@@ -65,7 +65,7 @@ uses one unit of the cell's tool-call budget.
 from codekit.run import run
 from codekit.git import Git
 from codekit.edit import replace_once
-from codekit.data import parse_frontmatter, load_yaml
+from codekit.data import parse_frontmatter, load_yaml, loads_json, loads_json_stream
 from codekit.hermes.kanban import Board
 
 r = run(["git", "status", "--porcelain=v1"], cwd=repo)  # RunResult, typed
@@ -74,6 +74,8 @@ Git(repo).ahead_behind("origin/main")  # (ahead, behind)
 replace_once(path, [("old anchor", "new text")])  # all-or-nothing, overlap-aware
 parse_frontmatter(open("SKILL.md").read()).meta  # no PyYAML needed
 Board().tasks(status="ready")  # read-only kanban
+run(["gh", "api", "user"]).json()  # one document, or JsonError naming the cause
+loads_json_stream(jsonl_text)  # JSON Lines, jq output: a list of documents
 ```
 
 `from codekit.compat import json_parse, shell_quote, retry` keeps the three
@@ -86,7 +88,7 @@ helpers that `hermes_tools` generates today.
 | `run` | `RunResult(returncode, output, stderr, timed_out)`. A plain Hermes run merges streams the way the `terminal` tool does; `exact=True` returns stdout and stderr apart and byte-for-byte, checked against a length and sha256 taken in the shell, or raises `ToolError` when truncation, ANSI stripping, redaction or a result hook changed them, or when the shell has no sha256 tool. A run that times out is the exception: it returns its partial output unverified, with `timed_out=True`, so check `ok` before you rely on the output. |
 | `git` | `git -C <repo>` plumbing; NUL-safe status parsing; `blob_sha1` equals `git hash-object`. |
 | `edit` | Every anchor must occur exactly once, counting overlapping matches; no partial edit; line endings kept. The write is bound to the bytes the edit was made from, so a detected concurrent change raises `EditError` and nothing another writer wrote is lost; the write is verified on disk. Through Hermes, the bytes on disk after the guarded read must equal the snapshot, and Hermes refuses a write if the file changes after that read: that refusal raises `ToolError`. Catch `CodekitError` to handle both. File-system failures, such as the file being deleted mid-edit, raise `OSError`. Locally (Linux only), the new file swaps in atomically with `renameat2(RENAME_EXCHANGE)` and the swap is undone if it displaced anything but the snapshot. A symlink is written through. Not covered: a writer holding the file open from before the edit, whose later write lands on the replaced copy. |
-| `data` | A zero-dependency YAML subset, tested against `yaml.safe_load`: it returns what PyYAML returns, or raises `YamlSubsetError`. Among what it refuses: number-like and time-like spellings that YAML 1.1 and 1.2 read differently, line breaks other than LF and CRLF, tabs outside comments and block scalars, and nesting deeper than 100 collections or than the caller's remaining Python stack allows. Only a stack within a few calls of Python's limit raises `RecursionError`, as `yaml.safe_load` would. Other scalars, booleans such as `yes` included, read as PyYAML reads them. A seeded differential fuzz test holds the contract. |
+| `data` | `loads_json` parses exactly one JSON document and accepts a UTF-8 BOM and raw control characters inside strings. `loads_json_stream` returns every whitespace-separated document (JSON Lines, `jq` output). Both raise `JsonError`, which is also a `json.JSONDecodeError`; every failure, invalid UTF-8 and too-deep nesting included, raises it. Its message names the cause (empty input, text before the JSON, trailing text, a second document, a malformed number) and quotes at most 40 characters of the input; positions index the text as passed. `RunResult.json()` and `.json_stream()` apply them to `output`. A zero-dependency YAML subset, tested against `yaml.safe_load`: it returns what PyYAML returns, or raises `YamlSubsetError`. Among what it refuses: number-like and time-like spellings that YAML 1.1 and 1.2 read differently, line breaks other than LF and CRLF, tabs outside comments and block scalars, and nesting deeper than 100 collections or than the caller's remaining Python stack allows. Only a stack within a few calls of Python's limit raises `RecursionError`, as `yaml.safe_load` would. Other scalars, booleans such as `yes` included, read as PyYAML reads them. A seeded differential fuzz test holds the contract. |
 | `hermes.kanban` | Board resolution identical to Hermes `kanban_db_path` (held by a contract matrix); read-only SQLite. |
 
 ## Where the helper set comes from

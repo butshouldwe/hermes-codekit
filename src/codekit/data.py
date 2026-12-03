@@ -21,16 +21,136 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from codekit.errors import YamlSubsetError
+from codekit.errors import JsonError, YamlSubsetError
+
+_DECODER = json.JSONDecoder(strict=False)
+_JSON_WS = re.compile(r"[ \t\n\r]*")  # JSON's whitespace; json.loads rejects any other
+_NUMBER_START = frozenset("-0123456789")
+_NUMBER_TAIL = frozenset("0123456789.eE+-")
+
+
+def _skip_ws(text: str, pos: int = 0) -> int:
+    match = _JSON_WS.match(text, pos)
+    return match.end() if match else pos
+
+
+def _excerpt(text: str, pos: int) -> str:
+    return repr(text[max(0, pos - 20) : pos + 20])
+
+
+def _line(text: str, pos: int) -> int:
+    return text.count("\n", 0, pos) + 1
+
+
+def _decode_input(text: str | bytes) -> tuple[str, int]:
+    """Return the caller's text and where JSON starts (after a UTF-8 BOM), or raise."""
+    if isinstance(text, bytes):
+        raw = text
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as err:
+            shown = raw.decode("utf-8", "replace")
+            pos = len(raw[: err.start].decode("utf-8"))
+            raise JsonError(f"input is not UTF-8 at byte {err.start}", shown, pos) from None
+    return text, (1 if text.startswith("\ufeff") else 0)
+
+
+def _decode_one(text: str, pos: int, start: int, document: int | None) -> tuple[Any, int]:
+    """Decode the document at ``pos``; every failure becomes a ``JsonError``."""
+    where = f"document {document}: " if document is not None else ""
+    try:
+        value, end = _DECODER.raw_decode(text, pos)
+    except json.JSONDecodeError as err:
+        if _skip_ws(text, start) == len(text):
+            reason = "input is empty or only whitespace; did the command fail or print nothing?"
+        elif err.msg == "Expecting value" and err.pos == _skip_ws(text, start):
+            reason = (
+                f"input does not start with JSON: {_excerpt(text, err.pos)}; if stderr is "
+                "mixed into run() output, use run(..., exact=True) and parse .output"
+            )
+        else:
+            reason = f"{err.msg} near {_excerpt(text, err.pos)}"
+        raise JsonError(f"{where}{reason}", text, err.pos, document) from None
+    except RecursionError:
+        reason = "nesting is too deep for the Python stack"
+        raise JsonError(f"{where}{reason}", text, pos, document) from None
+    except ValueError as err:  # e.g. an integer longer than sys.get_int_max_str_digits()
+        raise JsonError(f"{where}{err}", text, pos, document) from None
+    if end < len(text) and text[pos] in _NUMBER_START and text[end] in _NUMBER_TAIL:
+        reason = f"malformed number near {_excerpt(text, pos)}"  # "1e+", "1.", "01"
+        raise JsonError(f"{where}{reason}", text, end, document)
+    return value, end
 
 
 def loads_json(text: str | bytes) -> Any:
-    """``json.loads`` that accepts a UTF-8 BOM and raw control characters inside strings."""
-    if isinstance(text, bytes):
-        text = text.decode("utf-8")
-    if text.startswith("\ufeff"):
-        text = text[1:]
-    return json.loads(text, strict=False)
+    """Parse exactly one JSON document, accepting a UTF-8 BOM and raw control characters.
+
+    Every failure raises ``JsonError`` (a ``json.JSONDecodeError``) naming the cause: empty
+    input, text before the JSON, trailing text, or a second document, which
+    ``loads_json_stream`` reads. Positions index the text as passed, BOM included.
+    """
+    text, start = _decode_input(text)
+    value, end = _decode_one(text, _skip_ws(text, start), start, None)
+    rest = _skip_ws(text, end)
+    if rest == len(text):
+        return value
+    line = _line(text, rest)
+    try:
+        _decode_one(text, rest, start, None)
+    except JsonError:
+        reason = f"trailing text after the JSON document at line {line} near {_excerpt(text, rest)}"
+    else:
+        reason = (
+            f"a second JSON document starts at line {line} near {_excerpt(text, rest)}; "
+            "for JSON Lines or several documents use loads_json_stream"
+        )
+    raise JsonError(reason, text, rest)
+
+
+def _complete_before(text: str, stop: int) -> int:
+    """How many documents end, whitespace-separated, before ``stop``.
+
+    Uses the same checks as ``loads_json_stream``, so a malformed-number prefix such as
+    the ``1`` of ``1e+`` is not counted as a document.
+    """
+    prefix = text[:stop]
+    start = 1 if prefix.startswith("\ufeff") else 0
+    count, pos = 0, _skip_ws(prefix, start)
+    while pos < stop:
+        try:
+            _, end = _decode_one(prefix, pos, start, count)
+        except JsonError:
+            break
+        if end >= stop and prefix[pos] in _NUMBER_START:
+            break  # the bad byte may continue this number
+        count += 1
+        if end >= stop or _skip_ws(prefix, end) == end:
+            break  # the next document starts at the bad byte, or with no whitespace
+        pos = _skip_ws(prefix, end)
+    return count
+
+
+def loads_json_stream(text: str | bytes) -> list[Any]:
+    """Parse whitespace-separated JSON documents: JSON Lines, ``jq`` output, pretty streams.
+
+    Empty input returns ``[]``. Documents must be separated by whitespace; ``{}{}`` raises.
+    A bad document raises ``JsonError`` with ``document`` set to its 0-based index.
+    """
+    try:
+        text, start = _decode_input(text)
+    except JsonError as err:
+        index = _complete_before(err.doc, err.pos)
+        raise JsonError(f"document {index}: {err.reason}", err.doc, err.pos, index) from None
+    values: list[Any] = []
+    pos = _skip_ws(text, start)
+    while pos < len(text):
+        value, end = _decode_one(text, pos, start, len(values))
+        values.append(value)
+        pos = _skip_ws(text, end)
+        if pos == end and pos < len(text):
+            reason = f"document {len(values)}: no whitespace before it near {_excerpt(text, pos)}"
+            raise JsonError(reason, text, pos, len(values))
+    return values
 
 
 # --- scalar resolution (PyYAML safe_load parity, ambiguous forms refused) -------------

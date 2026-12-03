@@ -46,10 +46,16 @@ class RunResult:
         return self
 
     def json(self) -> Any:
-        """Parse ``output`` as JSON (UTF-8 BOM and raw control characters tolerated)."""
+        """Parse ``output`` as one JSON document with ``loads_json``; raises ``JsonError``."""
         from codekit.data import loads_json
 
         return loads_json(self.output)
+
+    def json_stream(self) -> list[Any]:
+        """Parse ``output`` as JSON Lines or several documents with ``loads_json_stream``."""
+        from codekit.data import loads_json_stream
+
+        return loads_json_stream(self.output)
 
 
 def to_command(cmd: str | Sequence[str]) -> str:

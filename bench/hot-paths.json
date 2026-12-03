@@ -49,8 +49,8 @@
       "reason": "hashlib-bound; would benchmark CPython's SHA-1, not codekit."
     },
     {
-      "surface": "codekit.data.loads_json",
-      "reason": "Thin wrapper over json.loads; would benchmark the stdlib."
+      "surface": "codekit.data.loads_json / loads_json_stream",
+      "reason": "Thin wrappers over json.JSONDecoder.raw_decode; would benchmark the stdlib."
     }
   ]
 }
