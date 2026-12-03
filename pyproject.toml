@@ -7,6 +7,9 @@ license = "MIT"
 requires-python = ">=3.11"
 dependencies = []
 
+[project.scripts]
+codekit-survey = "codekit.survey:main"
+
 [project.urls]
 Repository = "https://github.com/butshouldwe/hermes-codekit"
 Issues = "https://github.com/butshouldwe/hermes-codekit/issues"

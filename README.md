@@ -99,6 +99,37 @@ thing. 5.5% of the parseable results failed, and about a fifth of those
 failures were ones a typed helper removes: wrong result keys, a missing
 `yaml` module, missing environment variables.
 
+## Find what to fix
+
+`codekit.survey` ranks which kinds of `execute_code` work fail most in your
+own Hermes sessions. It reads `state.db` and `profiles/*/state.db` under the
+Hermes home (`--home`, else `HERMES_HOME`, else `~/.hermes`), pairs each cell
+with its result, and sorts cells into families such as YAML parsing, git or
+HTTP. A family's score is its failures times the distinct sessions that ran
+it. The table marks the families codekit covers, so a high score on an
+uncovered family points at a helper worth writing.
+
+```bash
+python -m codekit.survey                  # the last 30 days
+python -m codekit.survey --days 7 --json survey.json
+```
+
+Privacy contract:
+
+- Every database is opened read-only. The survey writes nothing except the
+  file you name with `--json`.
+- The output is counts only. It never contains cell code, cell output, file
+  paths, session ids, profile names, user names or host names. All profiles
+  are added together.
+- Exception names are shown only for Python built-in exceptions, codekit's own
+  errors and a short standard-library allowlist. Any other name is counted as
+  `(other)`.
+- Missing module names are hidden unless you pass `--show-modules`, because a
+  private package name can identify you.
+
+To share your counts, read the output, then paste it into the
+[survey issue form](https://github.com/butshouldwe/hermes-codekit/issues/new?template=survey.yml).
+
 ## How it is tested
 
 - **Against real Hermes.** The `contract` CI job runs the helpers through the
@@ -114,7 +145,7 @@ failures were ones a typed helper removes: wrong result keys, a missing
 
 ## Status
 
-Pre-release (0.1.0). Every change to the shipped code raises the version, and
+Pre-release (0.2.0). Every change to the shipped code raises the version, and
 CI refuses one that does not, so `pip install --upgrade` at a newer revision
 always replaces the installed copy. A Hermes-side registration seam, which would make `codekit`
 importable in every cell, is a separate proposal.
