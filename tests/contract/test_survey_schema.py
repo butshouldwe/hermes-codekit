@@ -21,10 +21,12 @@ from codekit import survey
 
 pytestmark = pytest.mark.contract
 
+# Written in this order, so the success comes last: Hermes's message timestamps decide
+# each failure's retries.
 CELLS = {
-    "ok": "import json\nprint(json.loads('[1]'))",
     "fails": "import json\njson.loads('{')",
     "custom": "class PrivateWidgetError(Exception): pass\nraise PrivateWidgetError('x')",
+    "ok": "import json\nprint(json.loads('[1]'))",
 }
 
 
@@ -96,4 +98,8 @@ def test_survey_reads_what_hermes_writes(
     assert found == {"JSONDecodeError": 2, "(other)": 1}
     json_row = next(r for r in data["families"] if r["family"] == "json parse")
     assert (json_row["cells"], json_row["failures"], json_row["sessions"]) == (4, 2, 2)
+    assert (json_row["preventable_failures"], json_row["score"]) == (2, 4)
+    # Profile 0: fails, custom, ok gives retries 2; profile 1: fails, ok gives 1.
+    assert (json_row["mean_retries"], json_row["unrecovered_failures"]) == (1.5, 0)
+    assert data["guard_bypass"] == {"cells": 0, "sessions": 0, "failures": 0}
     assert "PrivateWidgetError" not in text and "survey-contract" not in text
