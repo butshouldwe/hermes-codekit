@@ -107,13 +107,31 @@ def loads_json(text: str | bytes) -> Any:
     raise JsonError(reason, text, rest)
 
 
+def _complete_before(text: str, stop: int) -> int:
+    """How many documents end, whitespace-separated, before ``stop``."""
+    count, pos = 0, _skip_ws(text, 1 if text.startswith("\ufeff") else 0)
+    while pos < stop:
+        try:
+            _, end = _DECODER.raw_decode(text[:stop], pos)
+        except (ValueError, RecursionError):
+            break
+        if end >= stop:
+            break
+        count, pos = count + 1, _skip_ws(text, end)
+    return count
+
+
 def loads_json_stream(text: str | bytes) -> list[Any]:
     """Parse whitespace-separated JSON documents: JSON Lines, ``jq`` output, pretty streams.
 
     Empty input returns ``[]``. Documents must be separated by whitespace; ``{}{}`` raises.
     A bad document raises ``JsonError`` with ``document`` set to its 0-based index.
     """
-    text, start = _decode_input(text)
+    try:
+        text, start = _decode_input(text)
+    except JsonError as err:
+        index = _complete_before(err.doc, err.pos)
+        raise JsonError(f"document {index}: {err.reason}", err.doc, err.pos, index) from None
     values: list[Any] = []
     pos = _skip_ws(text, start)
     while pos < len(text):

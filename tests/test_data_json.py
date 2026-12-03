@@ -145,7 +145,10 @@ def test_every_failure_is_a_json_error() -> None:
     assert info.value.pos == 4
 
 
-@pytest.mark.parametrize(("text", "index"), [("1e+", 0), ("{}\n1e+", 1), ("{}\n1.", 1), ("01", 0)])
+@pytest.mark.parametrize(
+    ("text", "index"),
+    [("1e+", 0), ("{}\n1e+", 1), ("{}\n1.", 1), ("01", 0), ("-01", 0), ("{}\n-1e+", 1)],
+)
 def test_a_malformed_number_is_its_own_document(text: str, index: int) -> None:
     with pytest.raises(JsonError, match="malformed number") as info:
         loads_json_stream(text)
@@ -160,3 +163,12 @@ def test_trailing_text_is_not_called_a_document() -> None:
         loads_json("{} warning")
     assert "trailing text after the JSON document at line 1" in str(info.value)
     assert "loads_json_stream" not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    ("raw", "index"), [(b"\xff", 0), (b'{}\n"\xff"', 1), (b"[1]\n[2]\n12\xff", 2), (b"[1] \xff", 1)]
+)
+def test_invalid_utf8_names_its_document(raw: bytes, index: int) -> None:
+    with pytest.raises(JsonError, match=f"^document {index}: input is not UTF-8") as info:
+        loads_json_stream(raw)
+    assert info.value.document == index
