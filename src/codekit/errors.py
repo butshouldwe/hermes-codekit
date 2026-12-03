@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -60,6 +61,20 @@ class YamlSubsetError(CodekitError):
         super().__init__(f"line {line}: {reason}")
         self.line = line
         self.reason = reason
+
+
+class JsonError(CodekitError, json.JSONDecodeError):
+    """Text is not the JSON the caller asked for.
+
+    A ``json.JSONDecodeError`` too, so existing ``except`` clauses still catch it. The
+    message names the cause (empty input, text before the JSON, a second document) and
+    quotes at most 40 characters around ``pos``.
+    """
+
+    def __init__(self, reason: str, doc: str, pos: int, document: int | None = None) -> None:
+        json.JSONDecodeError.__init__(self, reason, doc, pos)
+        self.reason = reason
+        self.document = document
 
 
 class KanbanError(CodekitError):

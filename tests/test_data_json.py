@@ -1,0 +1,108 @@
+"""JSON from command and tool output: the shapes that failed in mined cells.
+
+The mined corpus (2026-11-02 to 2026-12-02, 14,198 cells) had 99 ``JSONDecodeError``
+failures: raw control characters in strings (33), empty or non-JSON input (26) and a
+second document after the first (23).
+"""
+
+import json
+import random
+
+import pytest
+
+from codekit.data import loads_json, loads_json_stream
+from codekit.errors import CodekitError, JsonError
+from codekit.run import run
+
+
+def test_raw_control_characters_and_bom_parse() -> None:
+    text = '{"msg": "line one\nline\ttwo"}'  # a raw newline and tab inside the string
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(text)
+    assert loads_json(text) == {"msg": "line one\nline\ttwo"}
+    assert loads_json(b"\xef\xbb\xbf" + text.encode()) == {"msg": "line one\nline\ttwo"}
+
+
+def test_json_lines_is_refused_by_loads_json_and_read_by_the_stream() -> None:
+    text = '{"n": 1}\n{"n": 2}\n'
+    with pytest.raises(JsonError) as info:
+        loads_json(text)
+    assert "second JSON document starts at line 2" in str(info.value)
+    assert "loads_json_stream" in str(info.value)
+    assert (info.value.lineno, info.value.colno) == (2, 1)
+    assert loads_json_stream(text) == [{"n": 1}, {"n": 2}]
+
+
+def test_trailing_scalar_is_not_dropped() -> None:
+    with pytest.raises(JsonError, match="second JSON document"):
+        loads_json("1 2")
+    assert loads_json("  [1, 2]\n\n") == [1, 2]
+
+
+def test_pretty_printed_stream_reads_every_document() -> None:
+    text = json.dumps({"a": [1, 2]}, indent=2) + "\n" + json.dumps({"b": None}, indent=2)
+    assert loads_json_stream(text) == [{"a": [1, 2]}, {"b": None}]
+
+
+@pytest.mark.parametrize("text", ["", "  \n", "\ufeff"])
+def test_empty_input_names_the_cause(text: str) -> None:
+    with pytest.raises(JsonError, match="input is empty"):
+        loads_json(text)
+    assert loads_json_stream(text) == []
+
+
+def test_text_before_the_json_is_refused_with_an_excerpt() -> None:
+    with pytest.raises(JsonError) as info:
+        loads_json('warning: cache miss\n{"ok": true}')
+    message = str(info.value)
+    assert "does not start with JSON" in message
+    assert "'warning: cache miss" in message
+    assert "exact=True" in message
+
+
+def test_stream_names_the_bad_document() -> None:
+    with pytest.raises(JsonError) as info:
+        loads_json_stream('{"a": 1}\n{"a": }\n')
+    assert info.value.document == 1
+    assert str(info.value).startswith("document 1: Expecting value")
+
+
+def test_stream_requires_whitespace_between_documents() -> None:
+    with pytest.raises(JsonError) as info:
+        loads_json_stream("{}{}")
+    assert info.value.document == 1
+    assert "no whitespace before it" in str(info.value)
+
+
+def test_error_is_a_json_decode_error_and_a_codekit_error() -> None:
+    for text in ("", "[1] [2]"):
+        with pytest.raises(json.JSONDecodeError) as info:
+            loads_json(text)
+        assert isinstance(info.value, CodekitError)
+        assert isinstance(info.value, ValueError)
+
+
+def test_excerpt_is_bounded() -> None:
+    secret_tail = "x" * 10_000
+    with pytest.raises(JsonError) as info:
+        loads_json("{} " + secret_tail)
+    assert len(str(info.value)) < 250
+
+
+def test_differential_against_json_loads() -> None:
+    rng = random.Random(20261203)
+    atoms: list[object] = [None, True, False, 0, -1, 2.5, "", "a b", "\u00e9"]
+    for _ in range(500):
+        doc: object = rng.choice(atoms)
+        for _ in range(rng.randrange(4)):
+            doc = [doc, rng.choice(atoms)] if rng.random() < 0.5 else {"k": doc}
+        text = json.dumps(doc, indent=rng.choice([None, 2]))
+        assert loads_json(text) == json.loads(text)
+        lines = [json.dumps(rng.choice(atoms)) for _ in range(rng.randrange(1, 5))]
+        assert loads_json_stream("\n".join(lines)) == [json.loads(x) for x in lines]
+
+
+def test_run_result_json_and_stream() -> None:
+    assert run("""printf '{"a": 1}\\n{"a": 2}\\n'""").json_stream() == [{"a": 1}, {"a": 2}]
+    with pytest.raises(JsonError, match="input is empty"):
+        run("true").json()

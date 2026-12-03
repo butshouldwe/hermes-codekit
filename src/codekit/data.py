@@ -21,16 +21,86 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from codekit.errors import YamlSubsetError
+from codekit.errors import JsonError, YamlSubsetError
+
+_DECODER = json.JSONDecoder(strict=False)
+_JSON_WS = re.compile(r"[ \t\n\r]*")
+
+
+def _skip_ws(text: str, pos: int = 0) -> int:
+    match = _JSON_WS.match(text, pos)
+    return match.end() if match else pos
+
+
+def _text(text: str | bytes) -> str:
+    if isinstance(text, bytes):
+        text = text.decode("utf-8")
+    return text[1:] if text.startswith("\ufeff") else text
+
+
+def _excerpt(text: str, pos: int) -> str:
+    return repr(text[max(0, pos - 20) : pos + 20])
+
+
+def _json_error(text: str, err: json.JSONDecodeError, document: int | None = None) -> JsonError:
+    """Name the cause an agent can act on; ``err.pos`` indexes ``text``."""
+    where = f"document {document}: " if document is not None else ""
+    start = _skip_ws(text)
+    if not text.strip():
+        reason = "input is empty or only whitespace; did the command fail or print nothing?"
+        return JsonError(f"{where}{reason}", text, err.pos, document)
+    if err.msg == "Expecting value" and err.pos == start:
+        reason = (
+            f"input does not start with JSON: {_excerpt(text, start)}; if stderr is mixed "
+            "into run() output, use run(..., exact=True) and parse .output"
+        )
+        return JsonError(f"{where}{reason}", text, err.pos, document)
+    reason = f"{err.msg} near {_excerpt(text, err.pos)}"
+    return JsonError(f"{where}{reason}", text, err.pos, document)
 
 
 def loads_json(text: str | bytes) -> Any:
-    """``json.loads`` that accepts a UTF-8 BOM and raw control characters inside strings."""
-    if isinstance(text, bytes):
-        text = text.decode("utf-8")
-    if text.startswith("\ufeff"):
-        text = text[1:]
-    return json.loads(text, strict=False)
+    """Parse exactly one JSON document, accepting a UTF-8 BOM and raw control characters.
+
+    Raises ``JsonError`` (a ``json.JSONDecodeError``) that names the cause: empty input,
+    text before the JSON, or a second document, which ``loads_json_stream`` reads.
+    """
+    text = _text(text)
+    try:
+        value, end = _DECODER.raw_decode(text, _skip_ws(text))
+    except json.JSONDecodeError as err:
+        raise _json_error(text, err) from None
+    end = _skip_ws(text, end)
+    if end != len(text):
+        line = text.count("\n", 0, end) + 1
+        reason = (
+            f"a second JSON document starts at line {line} near {_excerpt(text, end)}; "
+            "for JSON Lines or several documents use loads_json_stream"
+        )
+        raise JsonError(reason, text, end)
+    return value
+
+
+def loads_json_stream(text: str | bytes) -> list[Any]:
+    """Parse whitespace-separated JSON documents: JSON Lines, ``jq`` output, pretty streams.
+
+    Empty input returns ``[]``. Documents must be separated by whitespace; ``{}{}`` raises.
+    A bad document raises ``JsonError`` with ``document`` set to its 0-based index.
+    """
+    text = _text(text)
+    values: list[Any] = []
+    pos = _skip_ws(text)
+    while pos < len(text):
+        try:
+            value, end = _DECODER.raw_decode(text, pos)
+        except json.JSONDecodeError as err:
+            raise _json_error(text, err, len(values)) from None
+        values.append(value)
+        pos = _skip_ws(text, end)
+        if pos == end and pos < len(text):
+            reason = f"document {len(values)}: no whitespace before it near {_excerpt(text, pos)}"
+            raise JsonError(reason, text, pos, len(values))
+    return values
 
 
 # --- scalar resolution (PyYAML safe_load parity, ambiguous forms refused) -------------
