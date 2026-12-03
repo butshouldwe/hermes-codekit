@@ -32,3 +32,7 @@ suite against a real Hermes checkout (`ci/contract.sh`, see `AGENTS.md`).
 - A new benchmark needs an entry in `bench/hot-paths.json` with its
   provenance. Tool and network calls get contract tests, not benchmarks.
 - Keep the core free of runtime dependencies.
+- A change under `src/` raises `__version__` in `src/codekit/__init__.py`:
+  the patch number for a fix, the minor number for a new helper. CI checks
+  it (`ci/check_version.py`), because pip will not replace an installed copy
+  that has the same version.

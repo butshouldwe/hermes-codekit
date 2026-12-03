@@ -12,7 +12,7 @@ body:
     attributes:
       label: hermes-codekit version or commit
       description: '`python -c "import codekit; print(codekit.__version__)"`, or the commit you installed from.'
-      placeholder: '0.0.1'
+      placeholder: '0.1.0'
     validations:
       required: true
   - type: dropdown

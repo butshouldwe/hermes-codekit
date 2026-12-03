@@ -114,8 +114,9 @@ failures were ones a typed helper removes: wrong result keys, a missing
 
 ## Status
 
-Pre-release (0.0.1). Inside a cell today, put a checkout's `src/` on
-`sys.path`. A Hermes-side registration seam, which would make `codekit`
+Pre-release (0.1.0). Every change to the shipped code raises the version, and
+CI refuses one that does not, so `pip install --upgrade` at a newer revision
+always replaces the installed copy. A Hermes-side registration seam, which would make `codekit`
 importable in every cell, is a separate proposal.
 
 ## Contributing and security
