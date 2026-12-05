@@ -18,10 +18,13 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import re
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeAlias, cast
 
 from codekit.errors import JsonError, YamlSubsetError
+
+JsonValue: TypeAlias = str | int | float | bool | list["JsonValue"] | dict[str, "JsonValue"] | None
 
 _DECODER = json.JSONDecoder(strict=False)
 _JSON_WS = re.compile(r"[ \t\n\r]*")  # JSON's whitespace; json.loads rejects any other
@@ -105,6 +108,24 @@ def loads_json(text: str | bytes) -> Any:
             "for JSON Lines or several documents use loads_json_stream"
         )
     raise JsonError(reason, text, rest)
+
+
+def iter_jsonl(lines: Iterable[str]) -> Iterator[JsonValue]:
+    """Yield one JSON value per input line without reading ahead.
+
+    Uses the decoding rules of ``loads_json``. Blank lines and multiline
+    records raise ``JsonError``. Its message names the 1-based input line;
+    ``doc`` and ``pos`` still refer to that line's text.
+    """
+    for number, line in enumerate(lines, 1):
+        newline = line.find("\n", 0, len(line) - 1)
+        if newline != -1:
+            raise JsonError(f"JSONL line {number}: expected one physical line", line, newline)
+        try:
+            value = loads_json(line)
+        except JsonError as err:
+            raise JsonError(f"JSONL line {number}: {err.reason}", err.doc, err.pos) from None
+        yield cast(JsonValue, value)
 
 
 def _complete_before(text: str, stop: int) -> int:

@@ -81,6 +81,34 @@ loads_json_stream(jsonl_text)  # JSON Lines, jq output: a list of documents
 `from codekit.compat import json_parse, shell_quote, retry` keeps the three
 helpers that `hermes_tools` generates today.
 
+## Stream JSON Lines and inspect files
+
+```python
+from pathlib import Path
+from codekit.data import iter_jsonl
+from codekit.files import file_facts
+
+path = Path("events.jsonl")
+with path.open(encoding="utf-8") as lines:
+    for record in iter_jsonl(lines):
+        print(record)
+
+facts = file_facts(path)
+print(facts.sha256, oct(facts.mode), facts.size)
+```
+
+`iter_jsonl` yields one value per input line without reading ahead. It uses
+the decoding rules of `loads_json` and rejects blank lines and multiline
+records. A bad record raises `JsonError` with the 1-based input line in its
+message. Use `loads_json_stream` instead for pretty-printed or whitespace-separated
+documents you already have in memory.
+
+On POSIX, `file_facts` reads a regular file in bounded chunks. It follows
+symlinks and returns the raw SHA-256 hex digest, permission bits (including
+special bits), and byte size. It opens the file read-only and raises `OSError`
+on file errors. It does not promise a consistent snapshot of a file being
+edited in place. `git.hash_file` instead returns the Git blob SHA-1.
+
 ## What each module guarantees
 
 | Module | Guarantee |

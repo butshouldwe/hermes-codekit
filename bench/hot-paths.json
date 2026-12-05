@@ -25,6 +25,22 @@
       "provenance": "Same mining run: exact-replace edits (assert s.count(a)==1; s.replace) in 2,271 calls across 217 sessions, 6.9% parsed failure rate. Edits target source files of thousands of lines with several pairs per call; occurrence counting scans the whole text per pair.",
       "contract": "Twenty anchored replacements on a 5,000-line file stay linear in file size; a quadratic regression in occurrence counting would show here first.",
       "baseline_band": "pending: set from the first CodSpeed simulation run on main; proposed band +/-5% instructions"
+    },
+    {
+      "id": "iter_jsonl",
+      "symbol": "codekit.data.iter_jsonl",
+      "benchmark": "bench/test_bench_read_helpers.py::test_bench_iter_jsonl",
+      "provenance": "Sanitized example of a report that tallies a local JSON Lines event log; synthetic small records.",
+      "contract": "Consume all 4096 records, not just the generator, to measure per-line decoding overhead without file I/O.",
+      "baseline_band": "pending: measure on main"
+    },
+    {
+      "id": "file_facts_hash",
+      "symbol": "codekit.files.file_facts",
+      "benchmark": "bench/test_bench_read_helpers.py::test_bench_file_facts_hash",
+      "provenance": "Sanitized example of checking local artifact digests; deterministic binary data with repeating byte values.",
+      "contract": "Hash a 1 MiB in-memory stream through the same chunk loop as file_facts; exclude open, stat, and disk I/O.",
+      "baseline_band": "pending: measure on main"
     }
   ],
   "rejected": [
