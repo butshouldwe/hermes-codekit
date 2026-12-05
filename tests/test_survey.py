@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from codekit import survey
+from codekit import __version__, survey
 
 # The subset of Hermes's sessions and messages tables the survey reads, with the column
 # types and constraints Hermes declares (persistence/sqlite/_schema_ddl.py).
@@ -178,7 +178,7 @@ def test_two_profiles_add_up(
     assert (row["preventable_failures"], row["preventable_sessions"]) == (2, 2)
     assert row["top_exceptions"] == [["JSONDecodeError", 2]]
     assert data["schema_version"] == survey.SCHEMA_VERSION
-    assert data["codekit_version"] == "0.3.0"
+    assert data["codekit_version"] == __version__
     assert "cells 4  failures 2 (50.0%)  sessions 2" in text.splitlines()[0]
     assert text.rstrip().endswith(survey.ISSUE_URL)
 
