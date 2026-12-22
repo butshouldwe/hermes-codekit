@@ -9,13 +9,15 @@ import hashlib
 import re
 import shutil
 import subprocess
+import warnings
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
 from codekit.backend import HermesBackend, get_backend, in_hermes_cell, set_backend
+from codekit.edit import EditLintWarning, replace_once
 from codekit.errors import BudgetExhaustedError, CodekitError, EditError, ToolError
 
 
@@ -115,6 +117,75 @@ def test_write_reads_every_page_before_writing(tmp_path: Path) -> None:
     HermesBackend(tools).write_text(f, "x", expect="\n".join(lines) + "\n")
     assert [c[1].get("offset") for c in tools.calls[:3]] == [1, 2001, 4001]
     assert tools.calls[3][0] == "write_file"
+
+
+@pytest.mark.parametrize("action", ["default", "error"])
+@pytest.mark.parametrize("source", ["lint", "diagnostics", "both"])
+def test_edit_warns_on_each_write_with_findings(
+    tmp_path: Path, action: Literal["default", "error"], source: str
+) -> None:
+    f = _disk(tmp_path, "old\n")
+    lint_error = source in {"lint", "both"}
+    diagnostics = source in {"diagnostics", "both"}
+    reply: dict[str, object] = {}
+    if lint_error:
+        reply["lint"] = {"status": "error", "output": "unclosed bracket\n"}
+    if diagnostics:
+        reply["lsp_diagnostics"] = "Diagnostics:\n<diagnostics>\nERROR [1:2] missing field"
+
+    def write(content: str, **_: Any) -> dict[str, object]:
+        f.write_text(content)
+        return reply
+
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter(action)
+        for old, new in (("old", "new"), ("new", "end")):
+            tools = Scripted(_page([old], 1, 1, 1), write)
+            assert replace_once(f, [(old, new)], backend=HermesBackend(tools)).changed
+    assert f.read_text() == "end\n"
+    assert len(seen) == 2
+    for record in seen:
+        assert issubclass(record.category, UserWarning)
+        assert record.category is EditLintWarning
+        message = str(record.message)
+        assert str(f) in message
+        assert ("unclosed bracket" in message) == lint_error
+        assert ("missing field" in message) == diagnostics
+
+
+@pytest.mark.parametrize("status", ["ok", "skipped", None])
+def test_edit_is_silent_without_findings(tmp_path: Path, status: str | None) -> None:
+    f = _disk(tmp_path, "old\n")
+
+    def write(content: str, **_: Any) -> dict[str, object]:
+        f.write_text(content)
+        reply: dict[str, object] = {"warning": "tool note", "lsp_diagnostics": ""}
+        if status is not None:
+            reply["lint"] = {"status": status, "output": "not a lint error"}
+        return reply
+
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        result = replace_once(
+            f, [("old", "new")], backend=HermesBackend(Scripted(_page(["old"], 1, 1, 1), write))
+        )
+    assert not seen
+    assert result.warning == "tool note"
+
+
+def test_write_invalid_json_reply_raises_tool_error_without_retry(tmp_path: Path) -> None:
+    f = _disk(tmp_path, "old\n")
+
+    def broken(content: str, **_: Any) -> dict[str, object]:
+        f.write_text(content)
+        raise ValueError("invalid reply with arbitrary text")
+
+    tools = Scripted(_page(["old"], 1, 1, 1), broken)
+    with pytest.raises(ToolError, match="write_file: result is not valid JSON") as info:
+        replace_once(f, [("old", "new")], backend=HermesBackend(tools))
+    assert "arbitrary text" not in str(info.value)
+    assert [name for name, _ in tools.calls] == ["read_file", "write_file"]
+    assert f.read_text() == "new\n"
 
 
 def test_write_follows_next_offset_when_the_char_budget_cuts_a_page(tmp_path: Path) -> None:

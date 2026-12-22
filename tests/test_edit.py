@@ -1,11 +1,13 @@
 import errno
 import os
+import warnings
 from pathlib import Path
 
 import pytest
 
 import codekit.backend as backend_module
-from codekit.edit import apply_replacements, occurrences, replace_once
+from codekit.backend import Backend, LocalBackend
+from codekit.edit import EditResult, apply_replacements, occurrences, replace_once
 from codekit.errors import AnchorError, EditError
 
 
@@ -56,6 +58,33 @@ def test_identity_edit_does_not_write(tmp_path: Path) -> None:
     before = f.stat().st_mtime_ns
     assert not replace_once(f, [("same", "same")]).changed
     assert f.stat().st_mtime_ns == before
+
+
+def test_local_edit_does_not_lint(tmp_path: Path) -> None:
+    f = tmp_path / "settings.json"
+    f.write_text('{"enabled": true}\n')
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        result = replace_once(f, [("true", "")], backend=LocalBackend())
+    assert f.read_text() == '{"enabled": }\n'
+    assert not seen
+    empty = EditResult(str(f), True, result.diff)
+    assert result == empty
+    assert (empty.lint, empty.diagnostics, empty.warning, empty.extra) == (None, None, None, {})
+    assert hash(result) == hash(empty)
+
+
+def test_backend_that_returns_none_still_works(tmp_path: Path) -> None:
+    class OldBackend(LocalBackend):
+        def write_text(self, path: Path, text: str, *, expect: str | None = None) -> None:
+            super().write_text(path, text, expect=expect)
+
+    backend: Backend = OldBackend()
+    f = tmp_path / "notes.txt"
+    f.write_text("old\n")
+    result = replace_once(f, [("old", "new")], backend=backend)
+    assert f.read_text() == "new\n"
+    assert result == EditResult(str(f), True, result.diff)
 
 
 def test_non_utf8_file_is_refused(tmp_path: Path) -> None:
