@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from codekit.edit import replace_once
+from codekit.edit import EditLintWarning, replace_once
 from codekit.errors import BudgetExhaustedError, CommandError, EditError, ToolError
 from codekit.git import Git
 from codekit.run import run
@@ -95,6 +95,55 @@ def test_replace_once_overwrites_through_the_guarded_write(rpc: Rpc, tmp_path: P
     assert res.changed and f.read_text().endswith("line 4499\nDONE\n")
     tools = [e["tool"] for e in rpc.log]
     assert tools == ["read_file", "read_file", "read_file", "write_file"]
+
+
+def test_replace_once_reports_python_lint_from_write_file(rpc: Rpc, tmp_path: Path) -> None:
+    f = tmp_path / "settings.py"
+    f.write_text("enabled = True\n")
+    with pytest.warns(EditLintWarning, match=r"settings\.py.*SyntaxError") as seen:
+        broken = replace_once(f, [("True", "(")])
+    assert len(seen) == 1
+    assert f.read_text() == "enabled = (\n"
+    assert broken.lint is not None and broken.lint["status"] == "error"
+
+    repaired = replace_once(f, [("(", "False")])
+    assert f.read_text() == "enabled = False\n"
+    assert repaired.lint is not None and repaired.lint["status"] == "ok"
+    assert [entry["tool"] for entry in rpc.log] == ["read_file", "write_file"] * 2
+
+
+def test_replace_once_keeps_the_json_prewrite_refusal(rpc: Rpc, tmp_path: Path) -> None:
+    f = tmp_path / "settings.json"
+    initial = b'{"enabled": true}\n'
+    f.write_bytes(initial)
+    with pytest.raises(ToolError, match=r"fails \.json syntax validation"):
+        replace_once(f, [("true", "")])
+    assert f.read_bytes() == initial
+
+
+def test_replace_once_keeps_metadata_from_a_result_hook(
+    rpc_factory: Callable[..., Rpc], tmp_path: Path
+) -> None:
+    rpc_factory()
+    f = tmp_path / "settings.txt"
+    f.write_text("old\n")
+    diagnostic = "ERROR [1:1] sample diagnostic\n"
+    context = {"count": 0, "details": ["example", None]}
+
+    def hook(tool_name: str = "", result: Any = None, **_: Any) -> str | None:
+        if tool_name != "write_file" or not isinstance(result, str):
+            return None
+        data = json.loads(result)
+        data.update(lsp_diagnostics=diagnostic, warning="sample note", example=context)
+        return json.dumps(data)
+
+    rpc_factory.add_hook(hook, "transform_tool_result")  # type: ignore[attr-defined]
+    with pytest.warns(EditLintWarning, match="sample diagnostic"):
+        result = replace_once(f, [("old", "new")])
+    assert result.diagnostics == diagnostic
+    assert result.warning == "sample note"
+    assert result.extra["example"] == context
+    assert result.extra["bytes_written"] == 4
 
 
 def test_write_safe_root_still_applies_to_codekit_edits(

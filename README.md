@@ -81,6 +81,25 @@ loads_json_stream(jsonl_text)  # JSON Lines, jq output: a list of documents
 `from codekit.compat import json_parse, shell_quote, retry` keeps the three
 helpers that `hermes_tools` generates today.
 
+## See findings after a file edit
+
+In a Hermes cell, `replace_once` returns the findings from the guarded
+`write_file` call. If lint fails or the language server reports diagnostics,
+the edit emits one `EditLintWarning`, even if the same finding repeats. The
+warning does not undo a successful write. A tool refusal still raises `ToolError`.
+
+```python
+from codekit.edit import replace_once
+
+result = replace_once("settings.py", [("enabled = False", "enabled = True")])
+if result.lint is not None:
+    print(result.lint["status"])
+```
+
+`result.diagnostics` contains the language server text, and `result.warning`
+contains any note from the file tool. `result.extra` holds the remaining
+metadata, including keys added by result hooks. Local edits do not run a linter.
+
 ## Stream JSON Lines and inspect files
 
 ```python
@@ -195,7 +214,7 @@ To share your counts, read the output, then paste it into the
 
 ## Status
 
-Pre-release (0.3.0). Every change to the shipped code raises the version, and
+Pre-release (0.5.0). Every change to the shipped code raises the version, and
 CI refuses one that does not, so `pip install --upgrade` at a newer revision
 always replaces the installed copy. A Hermes-side registration seam, which would make `codekit`
 importable in every cell, is a separate proposal.

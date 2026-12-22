@@ -21,6 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Protocol, cast
 
@@ -46,8 +47,13 @@ class Backend(Protocol):
         self, command: str, *, cwd: str | None, timeout: float | None, exact: bool
     ) -> RunResult: ...
 
-    def write_text(self, path: Path, text: str, *, expect: str | None = None) -> None:
-        """Write ``text``; with ``expect``, refuse unless the file still holds ``expect``."""
+    def write_text(
+        self, path: Path, text: str, *, expect: str | None = None
+    ) -> Mapping[str, object] | None:
+        """Write ``text`` and return any write metadata; ``None`` means no metadata.
+
+        With ``expect``, refuse unless the file still holds ``expect``.
+        """
         ...
 
 
@@ -148,7 +154,9 @@ class HermesBackend:
             spill_path=spill if isinstance(spill, str) and spill else None,
         )
 
-    def write_text(self, path: Path, text: str, *, expect: str | None = None) -> None:
+    def write_text(
+        self, path: Path, text: str, *, expect: str | None = None
+    ) -> Mapping[str, object]:
         # Hermes refuses to overwrite a file the task has not read in full, so read every page
         # through the guarded tool first. That read authorizes the write. With ``expect``,
         # the bytes on disk after it must equal the snapshot exactly: that sees any change
@@ -173,7 +181,11 @@ class HermesBackend:
                     f"{path}: changed on disk before the guarded read (or the read was "
                     "redacted); nothing written"
                 )
-        unwrap("write_file", self.tools.write_file(str(path), text))
+        try:
+            reply = self.tools.write_file(str(path), text)
+        except ValueError:
+            raise ToolError("write_file", "result is not valid JSON; re-read the file") from None
+        return unwrap("write_file", reply)
 
     def _read_all(self, path: Path) -> list[str] | None:
         """Every line of ``path`` through guarded ``read_file`` pages, or ``None`` if missing."""
