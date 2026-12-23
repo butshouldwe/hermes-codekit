@@ -128,6 +128,25 @@ special bits), and byte size. It opens the file read-only and raises `OSError`
 on file errors. It does not promise a consistent snapshot of a file being
 edited in place. `git.hash_file` instead returns the Git blob SHA-1.
 
+## Read kanban rows
+
+```python
+from codekit.hermes.kanban import Board
+
+for row in Board().tasks(status="ready", limit=3):
+    print(row.id)  # Attribute access
+    print(row["id"])  # Field lookup
+```
+
+Tasks and comments support `row.get("id")`. For an unknown field, `get`
+returns its default and `row["field"]` raises `KeyError`.
+
+The board opens read-only. It reads epoch seconds and ISO-format text as UTC
+datetimes. Text without an offset is assumed to be UTC. An invalid timestamp
+raises `KanbanError` with the row ID, column and value. Tasks are ordered newest
+first before applying `limit`. Comments are ordered oldest first. Ties use
+ascending ID in both lists.
+
 ## What each module guarantees
 
 | Module | Guarantee |
