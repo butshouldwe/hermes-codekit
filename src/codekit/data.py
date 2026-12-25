@@ -30,6 +30,27 @@ _DECODER = json.JSONDecoder(strict=False)
 _JSON_WS = re.compile(r"[ \t\n\r]*")  # JSON's whitespace; json.loads rejects any other
 _NUMBER_START = frozenset("-0123456789")
 _NUMBER_TAIL = frozenset("0123456789.eE+-")
+# Match only the complete Hermes tools.results.truncation_notice as emitted by its
+# tool callers: literal LF pairs, known labels and units, comma-grouped ASCII counts.
+# Scan the decoded text without changing it; everything else follows the JSON decoder.
+_HERMES_COUNT = r"(?:0|[1-9][0-9]{0,2}(?:,[0-9]{3})*)"
+_HERMES_CUT = re.compile(
+    rf"\n\n\.\.\. \[(?:OUTPUT|MCP RESULT) TRUNCATED - "
+    rf"({_HERMES_COUNT}) (chars|bytes) omitted out of ({_HERMES_COUNT}) total\] \.\.\.\n\n"
+)
+
+
+def _reject_hermes_cut(text: str, *, stream: bool = False) -> None:
+    if match := _HERMES_CUT.search(text):
+        omitted, unit, total = match.groups()
+        reason = (
+            f"Hermes truncated output ({omitted} {unit} omitted out of {total} total); "
+            "rerun the command in smaller batches before parsing"
+        )
+        document = _complete_before(text, match.start()) if stream else None
+        if document is not None:
+            reason = f"document {document}: {reason}"
+        raise JsonError(reason, text, match.start() + 2, document)
 
 
 def _skip_ws(text: str, pos: int = 0) -> int:
@@ -91,8 +112,12 @@ def loads_json(text: str | bytes) -> Any:
     Every failure raises ``JsonError`` (a ``json.JSONDecodeError``) naming the cause: empty
     input, text before the JSON, trailing text, or a second document, which
     ``loads_json_stream`` reads. Positions index the text as passed, BOM included.
+
+    Refuses Hermes's complete truncation notice with its raw line breaks, even inside a
+    string (which strict JSON does not allow). A missing or changed notice is not detected.
     """
     text, start = _decode_input(text)
+    _reject_hermes_cut(text)
     value, end = _decode_one(text, _skip_ws(text, start), start, None)
     rest = _skip_ws(text, end)
     if rest == len(text):
@@ -156,12 +181,16 @@ def loads_json_stream(text: str | bytes) -> list[Any]:
 
     Empty input returns ``[]``. Documents must be separated by whitespace; ``{}{}`` raises.
     A bad document raises ``JsonError`` with ``document`` set to its 0-based index.
+
+    Like ``loads_json``, refuses Hermes's complete truncation notice with raw line breaks,
+    even inside a string. A missing or changed notice is not detected.
     """
     try:
         text, start = _decode_input(text)
     except JsonError as err:
         index = _complete_before(err.doc, err.pos)
         raise JsonError(f"document {index}: {err.reason}", err.doc, err.pos, index) from None
+    _reject_hermes_cut(text, stream=True)
     values: list[Any] = []
     pos = _skip_ws(text, start)
     while pos < len(text):

@@ -6,6 +6,7 @@ framing damage).
 """
 
 import hashlib
+import json
 import re
 import shutil
 import subprocess
@@ -18,7 +19,8 @@ import pytest
 
 from codekit.backend import HermesBackend, get_backend, in_hermes_cell, set_backend
 from codekit.edit import EditLintWarning, replace_once
-from codekit.errors import BudgetExhaustedError, CodekitError, EditError, ToolError
+from codekit.errors import BudgetExhaustedError, CodekitError, EditError, JsonError, ToolError
+from codekit.run import run
 
 
 class Scripted:
@@ -78,6 +80,29 @@ def test_spilled_output_is_read_back_in_full(tmp_path: Path) -> None:
     )
     r = HermesBackend(tools).run("seq", cwd=None, timeout=None, exact=False)
     assert len(r.output) == 100_000 and r.spill_path == str(spill)
+
+
+@pytest.mark.parametrize("method", ["json", "json_stream"])
+@pytest.mark.parametrize("has_spill", [False, True])
+def test_run_result_parses_full_json_or_names_the_cut(
+    tmp_path: Path, method: str, has_spill: bool
+) -> None:
+    value = "abc123"
+    reply = {
+        "output": '"ab\n\n... [OUTPUT TRUNCATED - 2 chars omitted out of 8 total] ...\n\n23"',
+        "exit_code": 0,
+    }
+    if has_spill:
+        spill = tmp_path / "full.json"
+        spill.write_bytes(json.dumps(value).encode())
+        reply["full_output_path"] = str(spill)
+    result = run("example", backend=HermesBackend(Scripted(reply)))
+    parse = result.json if method == "json" else result.json_stream
+    if has_spill:
+        assert parse() == (value if method == "json" else [value])
+    else:
+        with pytest.raises(JsonError, match="Hermes truncated output"):
+            parse()
 
 
 def test_exact_mode_refuses_when_framing_is_lost() -> None:
