@@ -100,6 +100,19 @@ if result.lint is not None:
 contains any note from the file tool. `result.extra` holds the remaining
 metadata, including keys added by result hooks. Local edits do not run a linter.
 
+## Parse JSON from Hermes output
+
+`loads_json` and `loads_json_stream` raise `JsonError` when they see Hermes's
+complete truncation notice with its raw line breaks. This includes a cut
+inside a quoted value or key, where the shortened output could still parse.
+The error reports how much Hermes omitted and points to the notice.
+
+In a cell, use `run(...).json()` or `run(...).json_stream()` to read the full
+output when the terminal reply provides `full_output_path`. If there is no
+full output file, rerun the command in smaller batches before parsing.
+The parsers cannot detect a cut with a missing or changed notice. Escaped
+notice text in JSON data still parses normally.
+
 ## Stream JSON Lines and inspect files
 
 ```python
