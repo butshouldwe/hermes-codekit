@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from codekit.errors import CommandError
+from codekit.errors import CommandError, ToolError
 from codekit.git import Git, blob_sha1, hash_file, parse_status_z
 
 
@@ -69,6 +69,14 @@ def test_status_rename_and_ahead_behind(repo: Path) -> None:
     assert g.changed_files("HEAD~1") == ["a.txt", "b c.txt"]
     assert g.show("HEAD~1", "a.txt") == "a\n"
     assert g.rev_parse() == git(repo, "rev-parse", "HEAD").strip()
+
+
+def test_show_refuses_invalid_utf8(repo: Path) -> None:
+    (repo / "a.txt").write_bytes(b"\xff")
+    git(repo, "commit", "-qam", "invalid text")
+    with pytest.raises(ToolError, match="not UTF-8"):
+        Git(repo).show("HEAD", "a.txt")
+    assert "ToolError" in (Git.show.__doc__ or "")
 
 
 def test_git_failure_is_typed(repo: Path) -> None:

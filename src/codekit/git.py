@@ -101,7 +101,7 @@ class Git:
         return [p for p in raw.split("\0") if p]
 
     def show(self, rev: str, path: str) -> str:
-        """File contents at ``rev`` (text; invalid UTF-8 is replaced)."""
+        """Return exact text at ``rev``. Invalid UTF-8 raises ``ToolError``."""
         return self.run("show", f"{rev}:{path}").output
 
     def status(self, paths: Sequence[str] = ()) -> list[StatusEntry]:
