@@ -246,7 +246,7 @@ To share your counts, read the output, then paste it into the
 
 ## Status
 
-Pre-release (0.5.0). Every change to the shipped code raises the version, and
+Pre-release. Every change to the shipped code raises the version, and
 CI refuses one that does not, so `pip install --upgrade` at a newer revision
 always replaces the installed copy. A Hermes-side registration seam, which would make `codekit`
 importable in every cell, is a separate proposal.
